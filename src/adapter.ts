@@ -46,6 +46,40 @@ import { sanitizeToolSchemas } from './schema.ts';
 
 export const AGENTROUTER_PROVIDER = 'agentrouter';
 
+/**
+ * 构造一个带内置失败码的 `LlmError`。
+ *
+ * DSH 0.2.2 起 `new LlmError(...)` 的 `code` 参数类型从 `string` 收紧为
+ * `BuiltinLlmFailureCode`（`LLM_FAILURE_CODES` 的键，或 `HTTP_<status>`）；
+ * 传入任意字符串不再**编译**。这里仍然只使用内置码，因此两侧都成立：
+ *
+ *  - `AUTH`          → 未配置 / 被拒绝的密钥
+ *  - `INVALID_CONFIG` → 代理地址不合法这类本地配置问题
+ *  - `TRANSPORT`      → 连接失败（网络、代理、DNS）
+ *  - `RATE_LIMIT` / `QUOTA` / `SERVER` / `INVALID_REQUEST` → 上游状态码映射
+ *  - `INVALID_RESPONSE` → 上游返回了 HTML（WAF 验证页）而不是模型数据
+ */
+function llmFailure(
+  message: string,
+  code: 'AUTH' | 'INVALID_CONFIG' | 'TRANSPORT' | 'RATE_LIMIT' | 'QUOTA' | 'SERVER' | 'INVALID_REQUEST' | 'INVALID_RESPONSE',
+  options?: { status?: number; cause?: unknown },
+): LlmError {
+  return new LlmError(message, code, options as ConstructorParameters<typeof LlmError>[2]);
+}
+
+/**
+ * 把一个上游 HTTP 状态码映射到内置失败码。
+ * @param status - 上游返回的状态码。
+ * @returns 语义最接近的内置失败码。
+ */
+function codeForStatus(status: number): 'AUTH' | 'QUOTA' | 'RATE_LIMIT' | 'SERVER' | 'INVALID_REQUEST' {
+  if (status === 401 || status === 403) return 'AUTH';
+  if (status === 402) return 'QUOTA';
+  if (status === 429) return 'RATE_LIMIT';
+  if (status >= 500) return 'SERVER';
+  return 'INVALID_REQUEST';
+}
+
 /** 5xx 状态码属于上游渠道瞬时错误。 */
 const RETRYABLE_STATUS = new Set([500, 502, 503, 504]);
 
@@ -187,7 +221,19 @@ export interface AgentRouterAdapterOptions {
  */
 type OpenBlock =
   | { kind: 'text'; acc: string }
-  | { kind: 'reasoning'; acc: string; signature?: string }
+  | {
+      kind: 'reasoning';
+      acc: string;
+      /** Anthropic 的真签名，或 Responses 的 encrypted_content。 */
+      signature?: string;
+      /**
+       * Responses 协议下收到的原始 `reasoning` item。
+       *
+       * 中转站只在 item 里下发加密的推理上下文（没有明文摘要），下一轮必须
+       * 把这个 item 原样放回 `input` 才能续上推理；因此这里整条留档。
+       */
+      item?: unknown;
+    }
   | { kind: 'tool-call'; id: string; name: string; acc: string };
 
 export class AgentRouterLlmAdapter extends LlmAdapter {
@@ -258,7 +304,7 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const cfg = this.resolveConfig();
     if (!cfg.apiKey) {
-      throw new LlmError(
+      throw llmFailure(
         '未配置 AgentRouter API Key。请在「设置 → 插件 → AgentRouter」中填写，或在 .credentials.yaml 中配置 AGENTROUTER_API_KEY。',
         'AUTH',
         { status: 401 },
@@ -267,7 +313,7 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
 
     const proxyCheck = validateProxyUrl(cfg.proxyUrl);
     if (!proxyCheck.ok) {
-      throw new LlmError(`代理配置不可用：${proxyCheck.message}`, 'INVALID_PROXY');
+      throw llmFailure(`代理配置不可用：${proxyCheck.message}`, 'INVALID_CONFIG');
     }
 
     const active = effectiveModels(cfg);
@@ -291,6 +337,15 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
         'Accept': 'text/event-stream',
       };
       payload = this.buildAnthropicPayload(options, modelInfo);
+    } else if (protocol === 'responses') {
+      url = `${cfg.endpoint.replace(/\/+$/, '')}/responses`;
+      headers = {
+        'Authorization': `Bearer ${cfg.apiKey}`,
+        'User-Agent': userAgent,
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+      };
+      payload = this.buildResponsesPayload(options, modelInfo);
     } else {
       url = `${cfg.endpoint.replace(/\/+$/, '')}/chat/completions`;
       headers = {
@@ -331,7 +386,7 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
           await delay(200 * attempt);
           continue;
         }
-        throw new LlmError(`连接 AgentRouter 失败: ${err?.message || String(err)}`, 'NETWORK_ERROR', { cause: err });
+        throw llmFailure(`连接 AgentRouter 失败: ${err?.message || String(err)}`, 'TRANSPORT', { cause: err });
       }
 
       if (upstreamRes.statusCode === 200) {
@@ -355,24 +410,20 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
 
       // 不可重发或已用尽重试次数
       const formatted = formatErrorMessage(upstreamRes.statusCode, bodyText, cfg.quotaHint);
-      const code = upstreamRes.statusCode === 401 ? 'AUTH'
-        : upstreamRes.statusCode === 402 ? 'QUOTA'
-        : upstreamRes.statusCode === 429 ? 'RATE_LIMIT'
-        : 'UPSTREAM_ERROR';
-      throw new LlmError(formatted, code, { status: upstreamRes.statusCode });
+      throw llmFailure(formatted, codeForStatus(upstreamRes.statusCode), { status: upstreamRes.statusCode });
     }
 
     if (!upstreamRes || upstreamRes.statusCode !== 200) {
       const formatted = formatErrorMessage(upstreamRes?.statusCode ?? 500, lastErrorBody, cfg.quotaHint);
-      throw new LlmError(formatted, 'UPSTREAM_ERROR', { status: upstreamRes?.statusCode });
+      throw llmFailure(formatted, codeForStatus(upstreamRes?.statusCode ?? 500), { status: upstreamRes?.statusCode });
     }
 
     const contentType = String(upstreamRes.headers['content-type'] ?? '');
     if (contentType.includes('text/html')) {
       await readBodyText(upstreamRes.body);
-      throw new LlmError(
+      throw llmFailure(
         'AgentRouter 返回了 HTML 网页而不是模型数据流（触发了上游阿里云 WAF 验证码风控）。请尝试在设置里将端点传输方式设为直连或更换端点。',
-        'WAF_BLOCKED',
+        'INVALID_RESPONSE',
         { status: 502 },
       );
     }
@@ -380,6 +431,8 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
     try {
       if (protocol === 'anthropic') {
         yield* this.streamAnthropic(upstreamRes.body, options.signal);
+      } else if (protocol === 'responses') {
+        yield* this.streamResponses(upstreamRes.body, options.signal);
       } else {
         yield* this.streamOpenAi(upstreamRes.body, options.signal);
       }
@@ -470,6 +523,131 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
     if (options.temperature !== undefined) payload.temperature = options.temperature;
     if (options.maxTokens !== undefined) payload.max_tokens = options.maxTokens;
     if (options.stop && options.stop.length > 0) payload.stop = options.stop;
+
+    return payload;
+  }
+
+  /**
+   * 构造 `/v1/responses`（OpenAI Responses API）的请求体。
+   *
+   * 与 chat/completions 的关键差异（全部经实测确认）：
+   *
+   *  - 输入是一条**扁平的 item 列表**，不是 messages 数组。用户/助手文本用
+   *    `{ role, content: [{ type: 'input_text' | 'output_text', text }] }`，
+   *    工具调用与结果用顶层 item：`function_call` / `function_call_output`，
+   *    两者靠 `call_id` 关联。
+   *  - 工具声明是**扁平**的 `{ type: 'function', name, description, parameters }`，
+   *    没有 `function` 包一层；`strict` 与 `parameters` 同级。
+   *  - `max_output_tokens` 取代 `max_tokens`；`stop` 不受支持。
+   *  - 思考强度放在 `reasoning: { effort }`；关闭思考用 `{ effort: 'none' }`。
+   *  - 上游把上一轮的 `reasoning` item（含 `encrypted_content`）原样回传时
+   *    能保住推理上下文；我们按 `replayState` 里存下的原样回放，没有就跳过。
+   * @param options - harness 传入的一次调用。
+   * @param info - 该模型的能力描述。
+   * @returns 可直接 POST 的请求体。
+   */
+  private buildResponsesPayload(options: GenerateOptions, info: AgentRouterModelInfo): Record<string, unknown> {
+    const input: any[] = [];
+    const systemParts: string[] = [];
+
+    if (options.system && options.system.trim()) {
+      systemParts.push(options.system.trim());
+    }
+
+    const pushText = (role: 'user' | 'assistant', text: string) => {
+      if (!text) return;
+      input.push({
+        role,
+        content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }],
+      });
+    };
+
+    for (const msg of options.messages) {
+      const role = (msg as any).role;
+      if (role === 'system' || role === 'developer') {
+        const text = extractText(msg);
+        if (text) systemParts.push(text);
+        continue;
+      }
+
+      if (role === 'user') {
+        pushText('user', extractText(msg));
+        continue;
+      }
+
+      if (role === 'assistant') {
+        const replayItems = (msg as any).source?.replayState?.blocks as Array<any> | undefined;
+        // 先把上一轮原样回放过的 reasoning item 放回去，保住推理上下文。
+        for (const b of replayItems ?? []) {
+          if (b?.type === 'reasoning' && b.item && typeof b.item === 'object') {
+            input.push(b.item);
+          }
+        }
+        pushText('assistant', extractText(msg));
+        for (const tc of extractToolCalls(msg)) {
+          input.push({
+            type: 'function_call',
+            call_id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments || '{}',
+          });
+        }
+        continue;
+      }
+
+      if (role === 'tool') {
+        const callId = (msg as any).toolCallId ?? (msg as any).source?.callId ?? '';
+        const isError = (msg as any).isError === true;
+        const text = extractText(msg);
+        input.push({
+          type: 'function_call_output',
+          call_id: callId,
+          // Responses API 只接受字符串 output；错误也以字符串表达，保持同形。
+          output: isError ? `ERROR: ${text}` : text,
+        });
+        continue;
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      model: info.id,
+      input,
+      stream: true,
+      // 中转站不下发 reasoning 明文，只回 encrypted_content；显式关闭存储，
+      // 避免服务端会话状态与本地回放两条真相来源。
+      store: false,
+    };
+
+    if (systemParts.length > 0) {
+      payload.instructions = systemParts.join('\n\n');
+    }
+
+    if (options.tools && options.tools.length > 0) {
+      const tools = options.tools.map((t: any) => {
+        const strict = t.strict ?? t.function?.strict ?? (typeof t.parameters === 'object' && t.parameters !== null ? t.parameters.strict : undefined);
+        const decl: Record<string, unknown> = {
+          type: 'function',
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters ?? { type: 'object', properties: {} },
+        };
+        if (strict !== undefined) decl.strict = strict;
+        return decl;
+      });
+      sanitizeToolSchemas({ tools });
+      payload.tools = tools;
+      payload.tool_choice = 'auto';
+      payload.parallel_tool_calls = true;
+    }
+
+    if (info.reasoning?.supports) {
+      const effort = options.reasoningEffort ?? 'medium';
+      // off / none 显式传 none：省略字段上游反而会自己思考。
+      payload.reasoning = { effort: effort === 'off' || effort === 'none' ? 'none' : effort };
+    }
+
+    if (options.temperature !== undefined) payload.temperature = options.temperature;
+    if (options.maxTokens !== undefined) payload.max_output_tokens = options.maxTokens;
 
     return payload;
   }
@@ -795,6 +973,271 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
       if (!finishEmitted) {
         finishEmitted = true;
         yield { type: 'finish', reason: { kind: 'stop' }, replayState: buildReplayState('stop') };
+      }
+    } catch (err: any) {
+      if (signal?.aborted) {
+        yield* this.closeBlocks(open);
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Request aborted' } } };
+        return;
+      }
+      throw err;
+    } finally {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      onAbort();
+    }
+  }
+
+  /**
+   * 解码 `/v1/responses` 的 SSE 流。
+   *
+   * 实测事件序列（`gpt-6.2-astra`，2026-11-28）：
+   *
+   *  文本：  response.created → response.in_progress
+   *          → response.output_item.added   (item.type = 'message')
+   *          → response.content_part.added
+   *          → response.output_text.delta  ×N
+   *          → response.output_text.done → response.content_part.done
+   *          → response.output_item.done → response.completed
+   *
+   *  思考：  response.output_item.added/.done  (item.type = 'reasoning',
+   *          带 `encrypted_content`，**没有**明文摘要)
+   *
+   *  工具：  response.output_item.added   (item.type = 'function_call'，带 call_id/name)
+   *          → response.function_call_arguments.delta ×N
+   *          → response.function_call_arguments.done
+   *          → response.output_item.done → response.completed
+   *
+   * 与 chat/completions 不同，这里**每个 item 都有权威的 added/done 边界**，
+   * 因此块序号直接由 `output_index` 决定，块结束落在 `output_item.done`。
+   * @param body - undici 的响应体。
+   * @param signal - 调用方取消信号；中止时立刻销毁上游 socket 以防继续计费。
+   */
+  private async *streamResponses(
+    body: import('undici').Dispatcher.ResponseData['body'],
+    signal?: AbortSignal,
+  ): AsyncIterable<StreamChunk> {
+    const onAbort = () => {
+      try {
+        body.destroy();
+      } catch {}
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Request aborted' } } };
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    let buffer = '';
+    let nextBlockIdx = 0;
+    let finishEmitted = false;
+    const open = new Map<number, OpenBlock>();
+    const allBlocks: OpenBlock[] = [];
+    /** output_index → 内容块序号（两者通常相同，但不假设）。 */
+    const blockOfOutputIndex = new Map<number, number>();
+    /** function_call 的 item_id → 内容块序号。 */
+    const blockOfItemId = new Map<string, number>();
+    /** 该回合按原样收到、可原样回放的 reasoning item。 */
+    const replayReasoningItems: unknown[] = [];
+    let sawToolCall = false;
+
+    const buildReplayState = (status: string): ReplayEnvelope => ({
+      response: { kind: 'responses', status },
+      blocks: allBlocks.map((b) => {
+        if (b.kind === 'reasoning') {
+          return { type: 'reasoning', signature: b.signature, ...(b.item ? { item: b.item } : {}) };
+        }
+        if (b.kind === 'tool-call') return { type: 'tool-call', id: b.id, name: b.name };
+        return { type: 'text' };
+      }),
+    });
+
+    const finishKind = (status: string): StreamChunk & { type: 'finish' } => {
+      if (status === 'incomplete') return { type: 'finish', reason: { kind: 'max-tokens' } };
+      if (sawToolCall) return { type: 'finish', reason: { kind: 'tool-calls' } };
+      return { type: 'finish', reason: { kind: 'stop' } };
+    };
+
+    try {
+      for await (const chunk of body) {
+        if (signal?.aborted) {
+          yield* this.closeBlocks(open);
+          yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Request aborted' } } };
+          return;
+        }
+
+        buffer += (chunk as Buffer).toString('utf8');
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') continue;
+
+          let json: any;
+          try {
+            json = JSON.parse(dataStr);
+          } catch {
+            continue;
+          }
+          const type = json?.type ?? '';
+          const outputIndex: number = typeof json?.output_index === 'number' ? json.output_index : 0;
+
+          // 1. 新 item 开始
+          if (type === 'response.output_item.added') {
+            const item = json.item;
+            if (item?.type === 'message') {
+              const idx = nextBlockIdx++;
+              blockOfOutputIndex.set(outputIndex, idx);
+              const tb: OpenBlock = { kind: 'text', acc: '' };
+              open.set(idx, tb);
+              allBlocks.push(tb);
+              yield { type: 'block-start', index: idx, blockType: 'text' };
+            } else if (item?.type === 'reasoning') {
+              const idx = nextBlockIdx++;
+              blockOfOutputIndex.set(outputIndex, idx);
+              const rb: OpenBlock = { kind: 'reasoning', acc: '', signature: '' };
+              open.set(idx, rb);
+              allBlocks.push(rb);
+              yield { type: 'block-start', index: idx, blockType: 'reasoning' };
+            } else if (item?.type === 'function_call') {
+              sawToolCall = true;
+              const idx = nextBlockIdx++;
+              blockOfOutputIndex.set(outputIndex, idx);
+              if (typeof item.id === 'string') blockOfItemId.set(item.id, idx);
+              const tcb: OpenBlock = { kind: 'tool-call', id: item.call_id ?? '', name: item.name ?? '', acc: '' };
+              open.set(idx, tcb);
+              allBlocks.push(tcb);
+              yield { type: 'block-start', index: idx, blockType: 'tool-call' };
+            }
+            continue;
+          }
+
+          // 2. 正文增量
+          if (type === 'response.output_text.delta') {
+            const idx = blockOfOutputIndex.get(outputIndex);
+            const delta = typeof json.delta === 'string' ? json.delta : '';
+            if (idx === undefined || !delta) continue;
+            const block = open.get(idx);
+            if (block?.kind === 'text') block.acc += delta;
+            yield { type: 'text-delta', index: idx, text: delta };
+            continue;
+          }
+
+          // 3. 工具参数增量
+          if (type === 'response.function_call_arguments.delta') {
+            const idx = blockOfItemId.get(json.item_id) ?? blockOfOutputIndex.get(outputIndex);
+            const delta = typeof json.delta === 'string' ? json.delta : '';
+            if (idx === undefined) continue;
+            const block = open.get(idx);
+            if (block?.kind === 'tool-call' && delta) block.acc += delta;
+            yield {
+              type: 'tool-call-delta',
+              index: idx,
+              id: ((block?.kind === 'tool-call' && block.id) || 'call_' + idx) as ToolCallId,
+              ...(block?.kind === 'tool-call' && block.name ? { name: block.name } : {}),
+              argumentsDelta: delta,
+            };
+            continue;
+          }
+
+          // 4. item 结束 —— 块结束的权威位置
+          if (type === 'response.output_item.done') {
+            const idx = blockOfOutputIndex.get(outputIndex);
+            const item = json.item;
+            if (idx === undefined) continue;
+            const block = open.get(idx);
+            if (block === undefined) continue;
+
+            if (block.kind === 'tool-call' && item?.type === 'function_call') {
+              // 上游在 done 里给出完整 arguments，比拼接结果更权威。
+              if (item.call_id) block.id = item.call_id;
+              if (item.name) block.name = item.name;
+              if (typeof item.arguments === 'string' && item.arguments.length >= block.acc.length) {
+                block.acc = item.arguments;
+              }
+            }
+            if (block.kind === 'reasoning' && item?.type === 'reasoning') {
+              // 中转站不发明文摘要，只给加密块；原样留着以便下一轮回放。
+              block.signature = typeof item.encrypted_content === 'string' ? item.encrypted_content : '';
+              block.item = item;
+              replayReasoningItems.push(item);
+            }
+            if (block.kind === 'text' && Array.isArray(item?.content)) {
+              const joined = item.content
+                .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+                .join('');
+              if (joined && joined.length >= block.acc.length) block.acc = joined;
+            }
+
+            open.delete(idx);
+            yield* this.closeBlocks(new Map<number, OpenBlock>([[idx, block]]));
+            continue;
+          }
+
+          // 5. 终止
+          if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+            const response = json.response ?? {};
+            const usage = response.usage;
+            if (usage) {
+              yield {
+                type: 'usage',
+                usage: {
+                  inputTokens: usage.input_tokens ?? 0,
+                  outputTokens: usage.output_tokens ?? 0,
+                  totalTokens: usage.total_tokens ?? 0,
+                  ...(usage.input_tokens_details?.cached_tokens
+                    ? { cacheReadTokens: usage.input_tokens_details.cached_tokens }
+                    : {}),
+                  ...(usage.output_tokens_details?.reasoning_tokens
+                    ? { reasoningTokens: usage.output_tokens_details.reasoning_tokens }
+                    : {}),
+                },
+              };
+            }
+
+            if (type === 'response.failed') {
+              // 上游明确报告失败：先把已打开的块收口，再以 error 结束。
+              yield* this.closeBlocks(open);
+              finishEmitted = true;
+              const failure = response.error ?? {};
+              yield {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: {
+                    code: typeof failure.code === 'string' && failure.code ? failure.code : 'INVALID_RESPONSE',
+                    message: typeof failure.message === 'string' && failure.message
+                      ? failure.message
+                      : 'AgentRouter 上游报告该回合失败。',
+                  },
+                },
+              };
+              return;
+            }
+
+            if (!finishEmitted) {
+              finishEmitted = true;
+              yield* this.closeBlocks(open);
+              const status = typeof response.status === 'string' ? response.status : (type === 'response.incomplete' ? 'incomplete' : 'completed');
+              const terminal = finishKind(status);
+              yield { ...terminal, replayState: buildReplayState(status) };
+            }
+            continue;
+          }
+        }
+      }
+
+      yield* this.closeBlocks(open);
+      if (!finishEmitted) {
+        finishEmitted = true;
+        yield { type: 'finish', reason: { kind: 'stop' }, replayState: buildReplayState('completed') };
       }
     } catch (err: any) {
       if (signal?.aborted) {

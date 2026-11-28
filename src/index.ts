@@ -91,7 +91,7 @@ export interface PluginConfig {
   userAgent: Volatile<string>;
   customModels: Volatile<string[]>;
   directEndpoints: Volatile<'auto' | 'always' | 'none'>;
-  protocolPreference: Volatile<'anthropic-first' | 'openai-first'>;
+  protocolPreference: Volatile<'responses-first' | 'openai-first' | 'anthropic-first'>;
   autoRefreshModels: Volatile<boolean>;
   silentRetry: Volatile<boolean>;
   silentRetryAttempts: Volatile<number>;
@@ -118,9 +118,13 @@ export const Config = z.object({
   directEndpoints: z.union([z.const('auto'), z.const('always'), z.const('none')]).default('auto')
     .volatile()
     .description('端点传输方式：auto=国内源站直连其余走代理；always=全部直连；none=全部走代理'),
-  protocolPreference: z.union([z.const('anthropic-first'), z.const('openai-first')]).default('anthropic-first')
+  protocolPreference: z.union([
+    z.const('responses-first'),
+    z.const('openai-first'),
+    z.const('anthropic-first'),
+  ]).default('responses-first')
     .volatile()
-    .description('协议择优策略：anthropic-first=优先 /v1/messages（带思考签名）；openai-first=全部走 /v1/chat/completions'),
+    .description('协议择优策略：responses-first=优先 /v1/responses（当前在售模型唯一支持的接口）；openai-first=优先 /v1/chat/completions；anthropic-first=优先 /v1/messages'),
   autoRefreshModels: z.boolean().default(true)
     .volatile()
     .description('启动时用中转站 /v1/models 的真实在售列表刷新模型目录'),

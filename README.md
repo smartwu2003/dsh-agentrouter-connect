@@ -29,8 +29,28 @@
   你在设置里填了模型列表就以你的为准 —— 缓存只是兜底，不会覆盖你的输入。
 - ♻️ **上游抖动自愈**：对渠道方言 400 与 5xx 自动重发（次数可配、可整体关闭）；
   客户端点「停止生成」时同步中止上游请求。
-- 🧮 **协议择优**：`anthropic-first`（默认）优先走 `/v1/messages`，thinking 块连同
-  signature 原样往返；`openai-first` 全部走 `/v1/chat/completions`。
+- 🧮 **三协议择优**：`responses-first`（默认）优先走 `/v1/responses`（OpenAI Responses
+  API），`openai-first` 优先 `/v1/chat/completions`，`anthropic-first` 优先
+  `/v1/messages`。择优只会落在该模型**确实支持**的协议上。
+
+> ### ⚠️ 为什么默认是 Responses
+>
+> 中转站的模型目录轮换很快，而当前在售的 `gpt-6.2-astra` / `gpt-6.2-sol`（2026-11-28
+> 实测）**只接受 `/v1/responses`**：
+>
+> | 端点 | 实测结果 |
+> |---|---|
+> | `POST /v1/responses` | **200**，SSE 流正常 |
+> | `POST /v1/chat/completions` | `400` 模型 … 不支持 /v1/chat/completions 接口，请改用 /v1/responses |
+> | `POST /v1/messages` | `404` |
+>
+> 所以旧版「只走 chat/completions 或 messages」的构建在这两个模型上**一个请求都发不出去**。
+> 三条协议路径现在都已实现并各有独立测试；若中转站日后恢复了某个渠道，改
+> `protocolPreference`（或 `config.json` 里的逐模型 `modelProtocols`）即可，无需改代码。
+>
+> 另外：中转站**不下发思考明文**，Responses 的 `reasoning` item 只带
+> `encrypted_content`。插件会把这个 item 原样留档并在下一轮回放，从而续上推理上下文；
+> 界面上因此看不到「思考过程」正文 —— 这是上游行为，不是插件丢数据。
 
 ---
 
@@ -40,12 +60,93 @@
 cd dsh-agentrouter-connect
 pnpm install
 pnpm run check    # tsc --noEmit
-pnpm test         # node --test test/*.test.mjs（24 项，全部离线）
+pnpm test         # node --test test/*.test.mjs（50 项，全部离线）
 npx tsdown        # 产出 lib/index.js（Host）与 lib/client.js（Web 模块）
 ```
 
-> 插件经 junction 部署到 `~/.dsh/profiles/<profile>/node_modules/dsh-agentrouter-connect`，
-> 重新构建后需**完全重启 DSH** 才会加载新的 `lib/`。
+### 安装（推荐：走宿主自己的安装通道）
+
+```bash
+# 本地目录
+dsh plugin --profile <profile> add /path/to/dsh-agentrouter-connect
+# 或打包后的 tarball
+npm pack
+dsh plugin --profile <profile> add ./dsh-agentrouter-connect-0.2.0.tgz
+```
+
+`dsh plugin add` 会**同时**写入 profile 的 `dependencies` 和 `dsh.profile.bundles`。
+
+> ### ⚠️ 只放一个 junction 是不够的
+>
+> 用 junction（目录联接）把仓库链进 `~/.dsh/profiles/<profile>/node_modules/dsh-agentrouter-connect`
+> 只解决了 Node 的**模块解析**；profile 是通过 `dsh.profile.bundles` 列表去发现 bundle 的
+> patch 层的。实测三种组合：
+>
+> | 做法 | `dependencies` | `dsh.profile.bundles` | 插件行是否出现 | 是否可用 |
+> |---|---|---|---|---|
+> | `dsh plugin add` | `link:...` | 有 | ✅ | ✅ |
+> | 只放 junction | `{}` | 无 | ❌ | ❌ 永远不加载 |
+> | junction + 手写 bundles | `{}` | 有 | ✅ | ✅ |
+>
+> 所以要么用 `dsh plugin add`，要么记得**同时**往 `dsh.profile.bundles` 里加一条
+> `dsh-agentrouter-connect`。只链目录会得到「装好了但设置页没有这张卡」的静默失败。
+
+> **构建产物才是被加载的东西。** 插件的 `main` 指向 `lib/index.js`，改完 `src/`
+> 不跑 `npx tsdown`，运行时执行的仍是旧代码。
+
+> ### ⚠️ 装之前先清掉 `llm-pi-ai` 里的同名 provider
+>
+> 如果 `~/.dsh/profiles/<profile>/cordis.patch.yml` 里已经有这样一段：
+>
+> ```yaml
+> - id: llm-pi-ai
+>   name: "@deepseek-ai/dsh-llm-pi-ai"
+>   config:
+>     providers:
+>       agentrouter:            # ← 这一段必须删掉
+>         apiKeyEnv: AGENTROUTER_API_KEY
+>         api: openai-responses
+>         baseURL: https://ps.air-outer.com/v1
+>         models: [...]
+> ```
+>
+> 它会把 `agentrouter` 这个 provider id 占掉。本插件也要注册同名 provider，两个适配器
+> 抢同一个 id 时，先注册的那个赢、后注册的直接失败：
+>
+> ```
+> llm-pi-ai (@deepseek-ai/dsh-llm-pi-ai): LlmError:
+> an adapter for provider "agentrouter" is already registered
+> ```
+>
+> 实测这条冲突**只会让 `llm-pi-ai` 这一行停用，本插件照常工作**（同一组合下仍返回
+> PONG）。但那条声明已经没用了 —— 它声明的是同一个 provider id、同一个端点，而
+> `llm-pi-ai` 无法满足中转站的 User-Agent 门禁（会被强制覆盖成
+> `deepseek-harness/<版本>`，上游回 `401 unauthorized client`）。所以删掉它更干净：
+> 只删 `agentrouter:` 这一段（含其下的 `apiKeyEnv` / `api` / `baseURL` / `models`），
+> 保留同级的其他 provider（`sensenova`、`shusheng`、`easy-cliproxyapi` 等）。
+
+### 在桌面版里安装
+
+桌面版（Desktop）的 `desktop` profile 由 Electron 应用独占管理，CLI 会直接拒绝：
+
+```
+dsh --profile desktop --dump-config
+→ error: profile "desktop" is managed exclusively by the Electron application
+```
+
+所以桌面版走应用内的安装入口：
+
+1. 先按上一条删掉 `cordis.patch.yml` 里的重复 `agentrouter` provider。
+2. 打开 **设置 → 内置插件 → 插件市场**，或用 **添加插件** 选择本地目录
+   `D:\Desktop\projects\dsh-project\dsh-agentrouter-connect`。
+3. **完全退出并重启 DSH**（`lib/` 在启动时加载）。
+4. 回到 **设置 → 内置插件**，搜索 `AgentRouter` —— 出现
+   「**AgentRouter 聚合代理**」卡片即为安装成功；点进去填 API Key。
+5. 模型选择器里应能看到 `gpt-6.2-astra` / `gpt-6.2-sol`（来自进程内适配器，
+   与 `llm-pi-ai` 那条路由不是同一个来源）。
+
+> 安装是否成功，看的是**插件列表里有没有这张卡**，而不是 `node_modules` 里有没有目录。
+> 只有 junction 没有 `dsh.profile.bundles` 条目时，目录在、卡不在。
 
 ### 版本要求
 
@@ -62,6 +163,11 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 「与当前 dsh 不兼容」并在启动时禁用 —— 这正是 0.1.0 版遇到的问题。改用区间后，
 同一份构建可以在整个 `0.2.x` 系列里运行。`engines.node` 只约束 Node 版本，不参与这项判定。
 
+已在 **DSH 0.2.2-rc.5** 上实测通过（含 `new LlmError` 收紧为
+`BuiltinLlmFailureCode` 这一破坏性变更：本插件只使用内置失败码
+`AUTH` / `INVALID_CONFIG` / `TRANSPORT` / `QUOTA` / `RATE_LIMIT` / `SERVER` /
+`INVALID_REQUEST` / `INVALID_RESPONSE`，因此在 0.2.2 上照常编译与运行）。
+
 ---
 
 ## ⚙️ 配置
@@ -77,16 +183,16 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 | `userAgent` | 文本 | 空 → `pi (平台 版本; 架构)` | 客户端标识；留空即官方支持的取值 |
 | `customModels` | 文本（一行一个） | 空 → 中转站实测缓存 → 内置种子表 | 模型 id 列表 |
 | `directEndpoints` | 三选一 | `auto` | `auto` 国内直连其余走代理 / `always` 全部直连 / `none` 全部走代理 |
-| `protocolPreference` | 二选一 | `anthropic-first` | 协议择优策略 |
+| `protocolPreference` | 三选一 | `responses-first` | 协议择优策略：`responses-first` / `openai-first` / `anthropic-first` |
 | `autoRefreshModels` | 开关 | 开 | 启动时用 `/v1/models` 刷新模型目录 |
-| `silentRetry` | 开关 | 开 | 渠道抖动时由回环服务重发 |
+| `silentRetry` | 开关 | 开 | 渠道抖动时由适配器内部重发（请求不再绕本地端口） |
 | `silentRetryAttempts` | 数字 1–10 | `3` | 单次请求的最大发送次数（含首次） |
 | `quotaHint` | 文本 | 见下 | 402 配额错误后追加的提示；留空关闭 |
 
 > **为什么没有「逐模型协议」下拉框？** schemastery 拒绝「volatile 字段嵌套在 volatile
 > 字段内部」，而按模型覆盖表的键是动态的（`z.dict`），因此它无法作为可热改字段暴露。
 > 需要逐模型控制时，直接在 `~/.dsh/agentrouter/config.json` 里写
-> `{"modelProtocols": {"deepseek-v4-flash": "openai"}}`，插件每次请求都会读取它。
+> `{"modelProtocols": {"gpt-6.2-sol": "openai"}}`，插件每次请求都会读取它。
 
 **配置只有一个来源：设置段（profile 补丁）。** `~/.dsh/agentrouter/config.json` 不再是
 任何配置项的第二个来源 —— 它只保存**缓存与覆盖**（中转站实测模型列表、同步时间、
@@ -138,9 +244,36 @@ POST /plugins/agentrouter/test
 node test/plugin.test.mjs     # 或 pnpm test
 ```
 
-42 项，全部离线（对本地 stub 中转站），覆盖：未鉴权即时拦截、无效代理拦截、零本地回环端口验证、取消生成即时中止上游连接防盗刷、Anthropic 思考真签名捕获与回放（无假签名安全降级）、两种协议的出站线格式、`strict` 工具保护、静默重试的四种判定与外层防放大、OpenAI 与 Anthropic SSE 双协议流式增量解析、自适应 thinking budget 约束、代理 scheme 校验、volatile 解包、模型目录同步的幂等性、协议择优、原生适配器契约与动态配置、以及「唯一的 HTTP 接口」这一约束。
+50 项，全部离线（对本地 stub 中转站），覆盖：未鉴权即时拦截、无效代理拦截、零本地回环端口验证、取消生成即时中止上游连接防盗刷、Anthropic 思考真签名捕获与回放（无假签名安全降级）、**三种协议的出站线格式**、**Responses 的扁平 item / 扁平工具 / `function_call_output` 回放**、**Responses 的 reasoning item 原样留档与回放**、**`incomplete` → `max-tokens`**、**`response.failed` → error finish**、`strict` 工具保护、静默重试的四种判定与外层防放大、OpenAI / Responses / Anthropic 三协议 SSE 流式增量解析、自适应 thinking budget 约束、代理 scheme 校验、volatile 解包、模型目录同步的幂等性、协议择优、原生适配器契约与动态配置、以及「唯一的 HTTP 接口」这一约束。
 
 > 若 `node --test` 因沙箱禁止子进程而报 `spawn EPERM`，直接 `node test/plugin.test.mjs` 即可。
+
+### 真实中转站冒烟测试
+
+```bash
+node scratch/verify-live-final.mjs        # 需要真实密钥
+```
+
+直接驱动**已构建的** `lib/index.js` 适配器，对真实中转站跑四类回合：
+纯文本、带思考、工具调用、工具结果回放。2026-11-28 实测结果：
+
+```
+gpt-6.2-astra  protocol=responses
+  text           finish=stop         text="PONG"    usage=in185/out6
+  reasoning      finish=stop         text="391"     usage=in238/out29
+  tool-call      finish=tool-calls   args={"city":"Paris"}
+  tool-roundtrip finish=stop         text="It’s 21°C (70°F) with clear skies in Paris."
+
+gpt-6.2-sol    protocol=responses
+  text / reasoning / tool-call / tool-roundtrip  —— 同样四种回合全部通过
+```
+
+再往上一层，用**隔离的 DSH profile**（`--from-default-profile headless`）做整机端到端：
+
+```bash
+DSH_HOME=<temp> dsh e2e --patch overlay.yml ... "reply with exactly: PONG"
+# → PONG，退出码 0
+```
 
 ---
 
@@ -149,10 +282,11 @@ node test/plugin.test.mjs     # 或 pnpm test
 ```
 src/index.ts        Host 入口：Config schema、apply()、原生适配器注册、诊断路由
 src/config.ts       配置解析与持久化、模型目录同步、旧密钥迁移
-src/catalog.ts      种子模型表、协议择优、覆盖套用
+src/catalog.ts      种子模型表、协议择优（responses / openai / anthropic）、覆盖套用
 src/net.ts          undici 传输、代理校验、连通性探测、UA 指纹
-src/schema.ts       出站工具 schema 清洗（两种协议形状、严格模式保护）
-src/adapter.ts      原生 AgentRouterLlmAdapter（内存直连、双协议流式、方言重发、真签名回放、即时中止）
+src/schema.ts       出站工具 schema 清洗（三种协议形状、严格模式保护）
+src/adapter.ts      原生 AgentRouterLlmAdapter（内存直连、三协议流式、方言重发、真签名/加密推理回放、即时中止）
 src/client/index.ts 浏览器半边：原生设置卡片
-test/               行为测试（42 项，全离线）
+test/               行为测试（50 项，全离线）
+scratch/            真实中转站的探针与冒烟脚本（不随包发布）
 ```

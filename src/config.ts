@@ -61,7 +61,7 @@ export interface AgentRouterConfig {
    */
   directEndpoints: DirectEndpointsMode;
   /**
-   * 协议择优策略：`anthropic-first`（默认）或 `openai-first`。
+   * 协议择优策略：`responses-first`（默认）、`openai-first` 或 `anthropic-first`。
    * 用户按模型的显式覆盖始终优先于它。
    */
   protocolPreference: AgentRouterProtocolPreference;
@@ -148,9 +148,14 @@ export function isAgentRouterProtocol(value: unknown): value is AgentRouterProto
   return value === 'openai' || value === 'anthropic';
 }
 
-/** 合法的协议择优策略。 */
+/**
+ * 合法的协议择优策略。
+ * @param value - 待校验的取值。
+ * @returns 是否为本插件认识的策略名。
+ * @see AgentRouterProtocolPreference
+ */
 export function isProtocolPreference(value: unknown): value is AgentRouterProtocolPreference {
-  return value === 'anthropic-first' || value === 'openai-first';
+  return value === 'responses-first' || value === 'openai-first' || value === 'anthropic-first';
 }
 
 /**
@@ -302,7 +307,7 @@ export function resolveConfig(entryConfig?: ResolveConfigInput): AgentRouterConf
 
   const directEndpoints: DirectEndpointsMode = isDirectEndpointsMode(entryDirectEndpoints) ? entryDirectEndpoints : 'auto';
 
-  const protocolPreference: AgentRouterProtocolPreference = isProtocolPreference(entryProtocolPreference) ? entryProtocolPreference : 'anthropic-first';
+  const protocolPreference: AgentRouterProtocolPreference = isProtocolPreference(entryProtocolPreference) ? entryProtocolPreference : 'responses-first';
 
   // 按模型的协议覆盖表：只接受合法的协议取值。
   const modelProtocols = normalizeModelProtocols(fileData.modelProtocols ?? entryModelProtocols);

@@ -12,10 +12,18 @@
  * without changing any tool's real meaning: an empty/missing `required` and an
  * absent `additionalProperties` describe the same contract for our purposes.
  *
- * Two wire shapes have to be covered, because this plugin speaks both protocols:
+ * Three wire shapes have to be covered, because this plugin speaks all three
+ * protocols:
  *
  *  - OpenAI `/chat/completions`  → `tools[].function.parameters`
+ *  - OpenAI `/responses`         → `tools[].parameters` (flat: no `function`)
  *  - Anthropic `/messages`       → `tools[].input_schema`
+ *
+ * The Responses shape is easy to miss: its tools carry no `function` wrapper,
+ * so a sanitizer that only knows the other two silently forwards the raw
+ * `required: null` placeholder and earns the very 400 this module exists to
+ * prevent. A flat tool is recognized by `type: 'function'` plus a top-level
+ * `parameters` or `name`.
  *
  * pi-ai fills the Anthropic root `required` itself (`required: schema.required ?? []`),
  * but it rebuilds only the root node — nested object schemas ride through
@@ -96,6 +104,7 @@ function isStrictTool(tool: Record<string, unknown>): boolean {
       tool.function.strict === true ||
       (isPlainObject(tool.function.parameters) && tool.function.parameters.strict === true)
     )) ||
+    (isPlainObject(tool.parameters) && tool.parameters.strict === true) ||
     (isPlainObject(tool.input_schema) && tool.input_schema.strict === true);
 }
 
@@ -115,7 +124,7 @@ export function sanitizeToolSchemas(body: unknown): number {
     if (!isPlainObject(tool)) continue;
     if (isStrictTool(tool)) continue;
 
-    // OpenAI shape: tools[].function.parameters
+    // OpenAI chat/completions shape: tools[].function.parameters
     const fn = tool.function;
     if (isPlainObject(fn) && 'parameters' in fn) {
       const before = JSON.stringify(fn.parameters);
@@ -133,6 +142,18 @@ export function sanitizeToolSchemas(body: unknown): number {
       const after = sanitizeJsonSchema(tool.input_schema);
       if (JSON.stringify(after) !== before) {
         tool.input_schema = after;
+        repaired++;
+      }
+      continue;
+    }
+
+    // Responses shape: a flat tool with no `function` wrapper.
+    if (tool.type === 'function' && ('parameters' in tool || 'name' in tool)) {
+      const rawSchema = 'parameters' in tool ? tool.parameters : { type: 'object', properties: {} };
+      const before = JSON.stringify(rawSchema);
+      const after = sanitizeJsonSchema(rawSchema);
+      if (JSON.stringify(after) !== before) {
+        tool.parameters = after;
         repaired++;
       }
     }

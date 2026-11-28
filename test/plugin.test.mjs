@@ -204,7 +204,7 @@ test('adapter.stream rejects invalid proxy configs before making upstream calls'
     },
     (err) => {
       assert.match(err.message, /代理配置不可用/);
-      assert.equal(err.code, 'INVALID_PROXY');
+      assert.equal(err.code, 'INVALID_CONFIG', 'built-in failure code: the proxy is local misconfiguration');
       return true;
     },
   );
@@ -267,6 +267,234 @@ test('a strict tool schema is left alone', async () => {
     tools: [{ name: 'x', parameters: strict, strict: true }],
   }));
   assert.deepEqual(JSON.parse(seen.at(-1).body).tools[0].function.parameters, strict);
+});
+
+// ---------------------------------------------------------------------------
+// Responses protocol (/v1/responses)
+//
+// The relay's live models reject /v1/chat/completions with 400 and /v1/messages
+// with 404, so this path is the one that actually serves a request. The shapes
+// below were captured from ps.air-outer.com on 2026-11-28.
+// ---------------------------------------------------------------------------
+
+test('a Responses-only model dispatches to /v1/responses even under another preference', async () => {
+  useHome();
+  const mod = await host();
+  // gpt-6.2-astra declares protocols: ['responses'] — no preference may override that.
+  const adapter = createAdapter(mod, { protocolPreference: 'anthropic-first', customModels: ['gpt-6.2-astra'] });
+  await collectStream(adapter.stream({ model: 'gpt-6.2-astra', messages: [{ role: 'user', content: 'hi' }] }));
+  const upstream = seen.at(-1);
+  assert.equal(upstream.url, '/v1/responses', 'the model only answers this endpoint');
+  assert.equal(upstream.headers.authorization, 'Bearer test-key');
+  assert.match(upstream.headers['user-agent'], /^pi \(/);
+  assert.equal(upstream.headers['x-api-key'], undefined, 'Responses uses a bearer token, not the Anthropic header');
+});
+
+test('the Responses path emits a flat item list, flat tools, and instructions', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+  await collectStream(adapter.stream({
+    model: 'gpt-6.2-astra',
+    system: 'be terse',
+    maxTokens: 64,
+    reasoningEffort: 'low',
+    messages: [
+      { role: 'developer', content: 'extra rule' },
+      { role: 'user', content: 'hi' },
+    ],
+    tools: [{ name: 'get_goal', description: 'x', parameters: { type: 'object', properties: {}, required: null } }],
+  }));
+  const body = JSON.parse(seen.at(-1).body);
+
+  assert.equal(body.model, 'gpt-6.2-astra');
+  assert.equal(body.stream, true);
+  assert.equal(body.store, false, 'no server-side response state');
+  assert.equal(body.max_output_tokens, 64, 'Responses spells the output cap this way');
+  assert.equal(body.max_tokens, undefined);
+  assert.deepEqual(body.reasoning, { effort: 'low' });
+
+  assert.match(body.instructions, /be terse/);
+  assert.match(body.instructions, /extra rule/, 'developer messages fold into instructions');
+  assert.deepEqual(body.input, [
+    { role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+  ], 'input is a flat item list, not a messages array');
+  assert.equal(body.messages, undefined);
+
+  // Tools are flat: no `function` wrapper, strict/parameters at the top level.
+  assert.equal(body.tools[0].type, 'function');
+  assert.equal(body.tools[0].name, 'get_goal');
+  assert.equal(body.tools[0].function, undefined);
+  assert.deepEqual(body.tools[0].parameters, { type: 'object', properties: {}, required: [] });
+  assert.equal(body.tool_choice, 'auto');
+});
+
+test('the Responses path sends tool results back as function_call_output items', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+  await collectStream(adapter.stream({
+    model: 'gpt-6.2-astra',
+    messages: [
+      { role: 'user', content: 'weather?' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'call_1', name: 'get_weather', arguments: '{"city":"Paris"}' }],
+        source: { kind: 'model', provider: 'agentrouter', model: 'gpt-6.2-astra' },
+      },
+      { role: 'tool', toolCallId: 'call_1', content: '{"tempC":21}', source: { kind: 'tool', callId: 'call_1' } },
+    ],
+  }));
+  const body = JSON.parse(seen.at(-1).body);
+  const kinds = body.input.map((i) => i.type ?? i.role);
+  assert.deepEqual(kinds, ['user', 'function_call', 'function_call_output']);
+
+  const fn = body.input[1];
+  assert.equal(fn.call_id, 'call_1');
+  assert.equal(fn.name, 'get_weather');
+  assert.equal(fn.arguments, '{"city":"Paris"}');
+
+  const out = body.input[2];
+  assert.equal(out.call_id, 'call_1', 'the result is linked to the call by call_id');
+  assert.equal(out.output, '{"tempC":21}');
+});
+
+test('the adapter decodes Responses SSE (text, reasoning, tool call, usage, finish)', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+
+  const sse = [
+    ['response.created', { type: 'response.created', response: { id: 'r1', status: 'in_progress' } }],
+    ['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { id: 'rs_1', type: 'reasoning', summary: [], encrypted_content: null, status: 'in_progress' } }],
+    ['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: { id: 'rs_1', type: 'reasoning', summary: [], encrypted_content: 'enc-abc', status: 'completed' } }],
+    ['response.output_item.added', { type: 'response.output_item.added', output_index: 1, item: { id: 'msg_1', type: 'message', status: 'in_progress', content: [], role: 'assistant' } }],
+    ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 1, item_id: 'msg_1', delta: 'PONG' }],
+    ['response.output_item.added', { type: 'response.output_item.added', output_index: 2, item: { id: 'fc_1', type: 'function_call', status: 'completed', arguments: '', call_id: 'call_9', name: 'ping' } }],
+    ['response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', output_index: 2, item_id: 'fc_1', delta: '{"v":7}' }],
+    ['response.output_item.done', { type: 'response.output_item.done', output_index: 2, item: { id: 'fc_1', type: 'function_call', status: 'completed', arguments: '{"v":7}', call_id: 'call_9', name: 'ping' } }],
+    ['response.output_item.done', { type: 'response.output_item.done', output_index: 1, item: { id: 'msg_1', type: 'message', status: 'completed', content: [{ type: 'output_text', text: 'PONG' }], role: 'assistant' } }],
+    ['response.completed', { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 185, output_tokens: 6, total_tokens: 191, output_tokens_details: { reasoning_tokens: 3 } } } }],
+  ].map(([ev, data]) => `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`).join('');
+
+  script = [{ raw: sse, persist: true }];
+  const chunks = await collectStream(adapter.stream({ model: 'gpt-6.2-astra', messages: [{ role: 'user', content: 'hi' }] }));
+
+  const begins = chunks.filter((c) => c.type === 'block-start');
+  assert.deepEqual(
+    begins.map((c) => c.blockType).sort(),
+    ['reasoning', 'text', 'tool-call'],
+    'reasoning, text and the tool call each open a block',
+  );
+
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('');
+  assert.equal(text, 'PONG');
+
+  const args = chunks.filter((c) => c.type === 'tool-call-delta').map((c) => c.argumentsDelta).join('');
+  assert.equal(args, '{"v":7}');
+
+  const ends = chunks.filter((c) => c.type === 'block-end');
+  assert.equal(ends.length, begins.length, 'every opened block is closed');
+  const toolEnd = ends.find((c) => c.block.type === 'tool-call');
+  assert.equal(toolEnd.block.id, 'call_9');
+  assert.equal(toolEnd.block.name, 'ping');
+  assert.equal(toolEnd.block.arguments, '{"v":7}');
+  const reasoningEnd = ends.find((c) => c.block.type === 'reasoning');
+  assert.equal(reasoningEnd.block.type, 'reasoning');
+
+  const usage = chunks.find((c) => c.type === 'usage');
+  assert.equal(usage.usage.inputTokens, 185);
+  assert.equal(usage.usage.outputTokens, 6);
+  assert.equal(usage.usage.totalTokens, 191);
+
+  const finish = chunks.find((c) => c.type === 'finish');
+  assert.equal(finish.reason.kind, 'tool-calls', 'a turn that produced a tool call finishes as tool-calls');
+});
+
+test('a Responses turn with no tool call finishes as stop', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+  const sse = [
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'm1', type: 'message', status: 'in_progress' } },
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'm1', delta: 'hi' },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'm1', type: 'message', content: [{ type: 'output_text', text: 'hi' }] } },
+    { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ].map((d) => `data: ${JSON.stringify(d)}\n\n`).join('');
+  script = [{ raw: sse, persist: true }];
+  const chunks = await collectStream(adapter.stream({ model: 'gpt-6.2-astra', messages: [{ role: 'user', content: 'hi' }] }));
+  const finish = chunks.find((c) => c.type === 'finish');
+  assert.equal(finish.reason.kind, 'stop');
+});
+
+test('a Responses reasoning item is preserved verbatim for replay', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+
+  const reasoningItem = { id: 'rs_1', type: 'reasoning', summary: [], encrypted_content: 'enc-abc', status: 'completed' };
+  const sse = [
+    { type: 'response.output_item.added', output_index: 0, item: { ...reasoningItem, encrypted_content: null, status: 'in_progress' } },
+    { type: 'response.output_item.done', output_index: 0, item: reasoningItem },
+    { type: 'response.output_item.added', output_index: 1, item: { id: 'fc_1', type: 'function_call', arguments: '', call_id: 'call_1', name: 'ping' } },
+    { type: 'response.function_call_arguments.done', output_index: 1, item_id: 'fc_1', arguments: '{}' },
+    { type: 'response.output_item.done', output_index: 1, item: { id: 'fc_1', type: 'function_call', arguments: '{}', call_id: 'call_1', name: 'ping' } },
+    { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 5, output_tokens: 5, total_tokens: 10 } } },
+  ].map((d) => `data: ${JSON.stringify(d)}\n\n`).join('');
+
+  script = [{ raw: sse, persist: true }];
+  const first = await collectStream(adapter.stream({ model: 'gpt-6.2-astra', messages: [{ role: 'user', content: 'hi' }] }));
+  const finish = first.find((c) => c.type === 'finish');
+  const reasoningSlot = finish.replayState.blocks.find((b) => b.type === 'reasoning');
+  assert.equal(reasoningSlot.signature, 'enc-abc', 'the encrypted reasoning content survives as the signature');
+  assert.deepEqual(reasoningSlot.item, reasoningItem, 'and the whole item is kept for a byte-identical replay');
+
+  // Now replay that assistant message and confirm the item goes back on the wire.
+  await collectStream(adapter.stream({
+    model: 'gpt-6.2-astra',
+    messages: [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'call_1', name: 'ping', arguments: '{}' }],
+        source: { kind: 'model', provider: 'agentrouter', model: 'gpt-6.2-astra', replayState: finish.replayState },
+      },
+    ],
+  }));
+  const body = JSON.parse(seen.at(-1).body);
+  const replayed = body.input.find((i) => i.type === 'reasoning');
+  assert.deepEqual(replayed, reasoningItem, 'the reasoning item is echoed back into input');
+});
+
+test('a Responses output cap maps to max-tokens and an incomplete status', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+  const sse = [
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'm1', type: 'message', status: 'in_progress' } },
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'm1', delta: 'partial' },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'm1', type: 'message', content: [{ type: 'output_text', text: 'partial' }] } },
+    { type: 'response.incomplete', response: { status: 'incomplete', usage: { input_tokens: 3, output_tokens: 9, total_tokens: 12 } } },
+  ].map((d) => `data: ${JSON.stringify(d)}\n\n`).join('');
+  script = [{ raw: sse, persist: true }];
+  const chunks = await collectStream(adapter.stream({ model: 'gpt-6.2-astra', messages: [{ role: 'user', content: 'hi' }] }));
+  const finish = chunks.find((c) => c.type === 'finish');
+  assert.equal(finish.reason.kind, 'max-tokens', 'an incomplete response is a length stop, not a silent truncation');
+});
+
+test('a Responses terminal failure becomes an error finish, not a dropped stream', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+  const sse = `data: ${JSON.stringify({
+    type: 'response.failed',
+    response: { status: 'failed', error: { code: 'server_error', message: 'upstream died' } },
+  })}\n\n`;
+  script = [{ raw: sse, persist: true }];
+  const chunks = await collectStream(adapter.stream({ model: 'gpt-6.2-astra', messages: [{ role: 'user', content: 'hi' }] }));
+  const finish = chunks.find((c) => c.type === 'finish');
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.message, 'upstream died');
 });
 
 // ---------------------------------------------------------------------------
@@ -704,15 +932,25 @@ test('saveConfig never persists a key into the JSON state file', async () => {
 
 test('the seed catalog lists the models the relay actually served', async () => {
   const mod = await host();
+  // Verified against https://ps.air-outer.com/v1/models on 2026-11-28.
   assert.deepEqual(
-    mod.AGENTROUTER_DEFAULT_MODELS.map((m) => m.id),
-    ['claude-opus-5', 'claude-opus-4-8', 'deepseek-v4-flash', 'gpt-6-astra'],
+    mod.AGENTROUTER_DEFAULT_MODELS.slice(0, 2).map((m) => m.id),
+    ['gpt-6.2-astra', 'gpt-6.2-sol'],
+    'the live models come first, so a fresh install without a key offers them',
   );
   assert.deepEqual(
     mod.AGENTROUTER_DEFAULT_MODELS.filter((m) => m.supportsImages).map((m) => m.id),
     [],
     'image input is unverified upstream, so nothing may claim it',
   );
+  for (const id of ['gpt-6.2-astra', 'gpt-6.2-sol']) {
+    const model = mod.AGENTROUTER_DEFAULT_MODELS.find((m) => m.id === id);
+    assert.deepEqual(
+      model.protocols,
+      ['responses'],
+      `${id} rejects /v1/chat/completions with 400 and /v1/messages with 404, so Responses is its only protocol`,
+    );
+  }
 });
 
 test('an unknown custom model falls back to conservative traits', async () => {
@@ -720,7 +958,7 @@ test('an unknown custom model falls back to conservative traits', async () => {
   const [unknown] = mod.resolveActiveModels(['totally-new-model']);
   assert.equal(unknown.supportsImages, false);
   assert.equal(unknown.maxTokens, 16384);
-  assert.deepEqual(unknown.protocols, ['openai']);
+  assert.deepEqual(unknown.protocols, ['responses', 'openai'], 'new relay models are Responses-first');
 });
 
 test('the catalog sync caches the relay answer without touching the section', async () => {
@@ -775,16 +1013,26 @@ test('the active-model view reflects a per-model protocol override', async () =>
   assert.equal(overridden[0].active, 'openai', 'a per-model override must be visible everywhere');
 
   const auto = mod.describeActiveModels(mod.resolveConfig(baseSection({ customModels: ['deepseek-v4-flash'] })));
-  assert.equal(auto[0].active, 'anthropic', 'without an override a dual-protocol model follows anthropic-first');
+  assert.equal(auto[0].active, 'responses', 'without an override a multi-protocol model follows responses-first');
 });
 
 test('the preference only decides among protocols the model supports', async () => {
   const mod = await host();
   const flash = mod.AGENTROUTER_DEFAULT_MODELS.find((m) => m.id === 'deepseek-v4-flash');
-  const astra = mod.AGENTROUTER_DEFAULT_MODELS.find((m) => m.id === 'gpt-6-astra');
+  const astra = mod.AGENTROUTER_DEFAULT_MODELS.find((m) => m.id === 'gpt-6.2-astra');
   assert.equal(mod.resolveModelProtocol(flash, 'anthropic-first'), 'anthropic');
   assert.equal(mod.resolveModelProtocol(flash, 'openai-first'), 'openai');
-  assert.equal(mod.resolveModelProtocol(astra, 'anthropic-first'), 'openai', 'an OpenAI-only model cannot be talked into Anthropic');
+  assert.equal(mod.resolveModelProtocol(flash, 'responses-first'), 'responses');
+  assert.equal(
+    mod.resolveModelProtocol(astra, 'anthropic-first'),
+    'responses',
+    'a Responses-only model cannot be talked into Anthropic',
+  );
+  assert.equal(
+    mod.resolveModelProtocol(astra, 'openai-first'),
+    'responses',
+    'nor into chat/completions',
+  );
 });
 
 // ---------------------------------------------------------------------------

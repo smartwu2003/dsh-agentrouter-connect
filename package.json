@@ -2,7 +2,7 @@
   "name": "dsh-agentrouter-connect",
   "displayName": "DSH AgentRouter Connect",
   "description": "将 AgentRouter 聚合模型接入 DeepSeek Harness：进程内直连（零本地端口）、原生设置页、国内源站直连绕 WAF、协议择优与渠道抖动重试。",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "author": "smartwu2003",
   "keywords": [
     "dsh-plugin",
