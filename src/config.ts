@@ -32,8 +32,22 @@ export const DEFAULT_QUOTA_HINT = '该模型的预算池本批额度已用完，
 /** 凭据引用的默认名字（与设置卡片、.credentials.yaml 的 refs 段一致）。 */
 export const DEFAULT_API_KEY_REF = 'AGENTROUTER_API_KEY';
 
+/**
+ * 控制台「系统令牌」的默认引用名。
+ *
+ * 这不是推理用的 API Key：官网 `/api/*` 只认「个人设置 → 系统令牌」，
+ * 拿推理密钥去读 `/api/user/self` 会回 `access token 无效`。两者必须分开存。
+ */
+export const DEFAULT_ACCOUNT_TOKEN_REF = 'AGENTROUTER_ACCOUNT_TOKEN';
+
+/** 控制台数字用户 ID 的默认引用名（New-Api-User 头）。 */
+export const DEFAULT_USER_ID_REF = 'AGENTROUTER_USER_ID';
+
 /** 默认端点：国内源站，实测直连可达。 */
 export const DEFAULT_ENDPOINT = 'https://ps.air-outer.com/v1';
+
+/** 控制台正名源站；国内 DNS 被污染，必须走代理。 */
+export const DEFAULT_DASHBOARD_ORIGIN = 'https://agentrouter.org';
 
 /**
  * 已知不可用的端点主机。
@@ -53,6 +67,14 @@ export interface AgentRouterConfig {
   endpoint: string;
   userAgent: string;
   customModels?: string[];
+  /** 控制台「系统令牌」引用名；空串表示不接控制台。 */
+  accountTokenEnv: string;
+  /** 控制台系统令牌本体（解析后）。 */
+  accountToken: string;
+  /** 控制台数字用户 ID。 */
+  accountUserId: string;
+  /** 控制台备用源站（走代理）。 */
+  dashboardBaseUrl: string;
   /**
    * 端点传输方式：
    *  - `auto`（默认）国内源站直连、其余走代理
@@ -228,6 +250,9 @@ export interface ResolveConfigInput {
   silentRetryAttempts?: number;
   quotaHint?: string;
   autoRefreshModels?: boolean;
+  accountTokenEnv?: string;
+  accountUserId?: string;
+  dashboardBaseUrl?: string;
 }
 
 function normalizeModelProtocols(raw: unknown): Record<string, AgentRouterProtocol> | undefined {
@@ -265,6 +290,9 @@ export function resolveConfig(entryConfig?: ResolveConfigInput): AgentRouterConf
   const entrySilentRetryAttempts = unwrap(entryConfig?.silentRetryAttempts);
   const entryQuotaHint = unwrap(entryConfig?.quotaHint);
   const entryAutoRefreshModels = unwrap(entryConfig?.autoRefreshModels);
+  const entryAccountTokenEnv = unwrap(entryConfig?.accountTokenEnv)?.trim();
+  const entryAccountUserId = unwrap(entryConfig?.accountUserId)?.trim();
+  const entryDashboardBaseUrl = unwrap(entryConfig?.dashboardBaseUrl)?.trim();
 
   // 这些字段**只**来自设置段（profile 补丁）+ 环境变量；config.json 不再作为第二
   // 来源。因此设置页显示的值就是插件使用的值，二者不可能各说各话。
@@ -277,6 +305,16 @@ export function resolveConfig(entryConfig?: ResolveConfigInput): AgentRouterConf
   const apiKey = entryApiKey
     || resolveCredentialApiKey(apiKeyEnv)
     || (typeof fileData.apiKey === 'string' ? fileData.apiKey.trim() : '');
+
+  // 控制台凭据与推理密钥是两套东西：官网 /api/* 只认系统令牌。
+  // 未配置时返回空串，控制台相关能力自行降级而不是报错。
+  const accountTokenEnv = entryAccountTokenEnv || DEFAULT_ACCOUNT_TOKEN_REF;
+  const accountToken = accountTokenEnv ? resolveCredentialApiKey(accountTokenEnv) : '';
+  const accountUserId = entryAccountUserId
+    || (accountTokenEnv ? resolveCredentialApiKey(`${accountTokenEnv}_USER_ID`) : '')
+    || '';
+
+  const dashboardBaseUrl = entryDashboardBaseUrl || env.AGENTROUTER_DASHBOARD_BASE_URL || DEFAULT_DASHBOARD_ORIGIN;
 
   const requestedEndpoint = entryEndpoint || env.AGENTROUTER_ENDPOINT || defaultEndpoint;
 
@@ -344,6 +382,10 @@ export function resolveConfig(entryConfig?: ResolveConfigInput): AgentRouterConf
     autoRefreshModels,
     modelCatalogSyncedAt,
     correctedEndpoint,
+    accountTokenEnv,
+    accountToken,
+    accountUserId,
+    dashboardBaseUrl,
   };
 }
 
@@ -354,7 +396,7 @@ export function resolveConfig(entryConfig?: ResolveConfigInput): AgentRouterConf
  * 逐模型协议覆盖）。代理、端点、重试策略等配置项归 profile 补丁所有，写在这里
  * 也不会被读取 —— 单一来源是这次重构的核心约束。
  *
- * apiKey 不属于这里（见文件头注释），传进来会被忽略。
+ * apiKey 与 accountToken 都不属于这里（见文件头注释），传进来会被忽略。
  * @param updates - 需要合并进 config.json 的字段。
  * @returns 合并后的完整配置。
  */
@@ -365,7 +407,7 @@ export function saveConfig(updates: Partial<AgentRouterConfig>): AgentRouterConf
     // Ignore
   }
   const current = readJsonFile(configFile());
-  const { apiKey: _ignoredApiKey, ...persistable } = updates;
+  const { apiKey: _ignoredApiKey, accountToken: _ignoredToken, ...persistable } = updates;
   const merged = { ...current, ...persistable };
   const file = configFile();
   writeFileSync(file, JSON.stringify(merged, null, 2), { encoding: 'utf8', mode: 0o600 });

@@ -20,9 +20,12 @@ import {
   credentialApiKey,
   DEFAULT_QUOTA_HINT,
   DEFAULT_API_KEY_REF,
+  DEFAULT_ACCOUNT_TOKEN_REF,
+  DEFAULT_DASHBOARD_ORIGIN,
   type AgentRouterConfig,
 } from './config.ts';
-import { validateProxyUrl, testConnection } from './net.ts';
+import { validateProxyUrl, testConnection, getAgentRouterUserAgent } from './net.ts';
+import { fetchConsoleSnapshot } from './console.ts';
 import {
   AgentRouterLlmAdapter,
   AGENTROUTER_PROVIDER,
@@ -64,6 +67,23 @@ export {
   shouldBypassProxy,
   validateProxyUrl,
 } from './net.ts';
+export {
+  fetchConsoleSnapshot,
+  consoleOriginOf,
+  projectCheckin,
+  shanghaiDate,
+  shanghaiDayStart,
+  DEFAULT_CONSOLE_ORIGIN,
+  FAILOVER_CONSOLE_ORIGIN,
+  type ConsoleSnapshot,
+  type ConsoleBalance,
+  type ConsoleUsage,
+  type ConsoleCheckinStatus,
+  type ConsoleLogEntry,
+  type ConsoleAnnouncement,
+  type ConsoleClientOptions,
+  type ConsoleCredentials,
+} from './console.ts';
 
 export const name = 'llm-agentrouter';
 export const inject = ['llm'];
@@ -96,6 +116,9 @@ export interface PluginConfig {
   silentRetry: Volatile<boolean>;
   silentRetryAttempts: Volatile<number>;
   quotaHint: Volatile<string>;
+  accountTokenEnv: Volatile<string>;
+  accountUserId: Volatile<string>;
+  dashboardBaseUrl: Volatile<string>;
 }
 
 export const Config = z.object({
@@ -137,6 +160,16 @@ export const Config = z.object({
   quotaHint: z.string().default(DEFAULT_QUOTA_HINT)
     .volatile()
     .description('402 配额错误后追加的提示文案；留空关闭'),
+  accountTokenEnv: z.string().default(DEFAULT_ACCOUNT_TOKEN_REF)
+    .role('credential-ref')
+    .volatile()
+    .description('控制台「系统令牌」的凭据引用名（读余额/用量/签到状态用；不是推理用的 API Key）'),
+  accountUserId: z.string().default('')
+    .volatile()
+    .description('控制台数字用户 ID（随系统令牌一起发送，对应 New-Api-User 请求头）'),
+  dashboardBaseUrl: z.string().default(DEFAULT_DASHBOARD_ORIGIN)
+    .volatile()
+    .description('控制台备用源站（默认 agentrouter.org，国内需代理）；国内源站被 WAF 拦截时自动切到这里'),
 });
 
 export async function apply(ctx: Context, config: PluginConfig = {} as PluginConfig): Promise<void> {
@@ -152,6 +185,9 @@ export async function apply(ctx: Context, config: PluginConfig = {} as PluginCon
     silentRetry: readCell(config.silentRetry),
     silentRetryAttempts: readCell(config.silentRetryAttempts),
     quotaHint: readCell(config.quotaHint),
+    accountTokenEnv: readCell(config.accountTokenEnv),
+    accountUserId: readCell(config.accountUserId),
+    dashboardBaseUrl: readCell(config.dashboardBaseUrl),
   });
 
   const initialCfg = liveConfig();
@@ -209,18 +245,23 @@ export async function apply(ctx: Context, config: PluginConfig = {} as PluginCon
     }
   })();
 
-  registerDiagnostics(ctx, liveConfig);
+  registerDiagnostics(ctx, liveConfig, ctx.logger);
 }
 
 /**
  * 注册一个无参数的诊断路由。
  */
-function registerDiagnostics(ctx: Context, liveConfig: () => AgentRouterConfig): void {
+function registerDiagnostics(
+  ctx: Context,
+  liveConfig: () => AgentRouterConfig,
+  liveLogger?: { info?(...a: unknown[]): void; warn?(...a: unknown[]): void },
+): void {
   ctx.inject(['webServer'], (sub) => {
     const webServer = sub.get('webServer') as {
       register?(route: { kind: string; path: string; handler: (req: unknown, res: unknown) => void }): (() => void) | undefined;
     } | undefined;
     if (!webServer?.register) return;
+    const register = webServer.register.bind(webServer);
 
     const sendJson = (res: unknown, status: number, body: unknown): void => {
       const r = res as { writeHead(status: number, headers?: Record<string, string>): void; end(chunk?: string): void };
@@ -228,7 +269,9 @@ function registerDiagnostics(ctx: Context, liveConfig: () => AgentRouterConfig):
       r.end(JSON.stringify(body));
     };
 
-    return webServer.register({
+    const disposers: Array<(() => void) | undefined> = [];
+
+    const disconnectTest = register({
       kind: 'exact',
       path: '/plugins/agentrouter/test',
       handler: (req, res) => {
@@ -254,5 +297,41 @@ function registerDiagnostics(ctx: Context, liveConfig: () => AgentRouterConfig):
         })();
       },
     });
+    disposers.push(disconnectTest);
+
+    // 控制台快照：余额 / 用量 / 模型 / 公告 / 签到状态。
+    // 与 /test 一样不接受任何参数 —— 端点、代理、凭据全部取自已保存的配置，
+    // 因此不存在把令牌导向任意主机的可能。
+    const disconnectConsole = register({
+      kind: 'exact',
+      path: '/plugins/agentrouter/console',
+      handler: (req, res) => {
+        void (async () => {
+          const method = String((req as { method?: unknown }).method ?? 'GET').toUpperCase();
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'POST only' });
+            return;
+          }
+          const cfg = liveConfig();
+          const snapshot = await fetchConsoleSnapshot({
+            endpoint: cfg.endpoint,
+            dashboardBaseUrl: cfg.dashboardBaseUrl,
+            proxyUrl: cfg.proxyUrl,
+            directEndpoints: cfg.directEndpoints,
+            credentials: { accountToken: cfg.accountToken, userId: cfg.accountUserId },
+            userAgent: cfg.userAgent || getAgentRouterUserAgent(),
+            logger: liveLogger,
+          });
+          sendJson(res, 200, snapshot);
+        })();
+      },
+    });
+    disposers.push(disconnectConsole);
+
+    return () => {
+      for (const dispose of disposers) {
+        try { dispose?.(); } catch { /* ignore */ }
+      }
+    };
   });
 }

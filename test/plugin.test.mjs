@@ -1154,7 +1154,11 @@ test('the only HTTP route is the parameter-free connectivity probe', async () =>
   };
   try {
     await mod.apply(ctx, runtimeSection({ autoRefreshModels: false }));
-    assert.deepEqual([...routes.keys()], ['/plugins/agentrouter/test']);
+    assert.deepEqual(
+      [...routes.keys()].sort(),
+      ['/plugins/agentrouter/console', '/plugins/agentrouter/test'],
+      'both diagnostic routes are parameter-free',
+    );
 
     const route = routes.get('/plugins/agentrouter/test');
     const call = (method) => new Promise((resolve) => {
@@ -1166,9 +1170,90 @@ test('the only HTTP route is the parameter-free connectivity probe', async () =>
     assert.equal(ok.status, 200);
     assert.equal(JSON.parse(ok.body).ok, true);
     assert.ok(!ok.body.includes('test-key'), 'the probe must not echo the key');
+
+    // The console route must refuse GET and must not need any request body.
+    const consoleRoute = routes.get('/plugins/agentrouter/console');
+    const consoleCall = (method) => new Promise((resolve) => {
+      const res = { status: 0, body: '', writeHead(s) { this.status = s; }, end(c) { this.body = c ?? ''; resolve(this); } };
+      consoleRoute.handler({ method }, res);
+    });
+    assert.equal((await consoleCall('GET')).status, 405);
+    const snap = await consoleCall('POST');
+    assert.equal(snap.status, 200);
+    const parsed = JSON.parse(snap.body);
+    assert.equal(parsed.ok, false, 'without a system token there is nothing to read');
+    assert.equal(parsed.needsCredential, true);
+    assert.ok(!snap.body.includes('test-key'), 'the console route must not echo any credential');
   } finally {
     for (const dispose of effects) { try { dispose(); } catch { /* ignore */ } }
   }
+});
+
+// ---------------------------------------------------------------------------
+// Console client
+// ---------------------------------------------------------------------------
+
+test('the console client refuses to send anything without a system token', async () => {
+  const mod = await host();
+  const snap = await mod.fetchConsoleSnapshot({
+    endpoint: 'https://relay.invalid/v1',
+    credentials: { accountToken: '' },
+    userAgent: 'pi (test)',
+  });
+  assert.equal(snap.ok, false);
+  assert.equal(snap.needsCredential, true);
+  assert.equal(snap.latencyMs, 0, 'no network attempt is made');
+  assert.match(snap.errors.credential, /系统令牌/);
+});
+
+test('check-in status is decided in Beijing time from today\u2019s log only', async () => {
+  const mod = await host();
+  // 2026-11-29 00:30 Beijing == 2026-11-28 16:30 UTC: a host in UTC must still
+  // report the 29th, because the relay resets at Beijing midnight.
+  const now = new Date('2026-11-28T16:30:00Z');
+  assert.equal(mod.shanghaiDate(now), '2026-11-29');
+
+  const todayNoonBeijing = Math.floor(Date.parse('2026-11-29T12:00:00+08:00') / 1000);
+  const yesterdayNoonBeijing = Math.floor(Date.parse('2026-11-28T12:00:00+08:00') / 1000);
+
+  const claimed = mod.projectCheckin([
+    { createdAt: todayNoonBeijing, type: 4, content: '每日签到成功，增加额度 ＄25.000000 额度' },
+  ], now);
+  assert.equal(claimed.checkedIn, true);
+  assert.equal(claimed.date, '2026-11-29');
+  assert.equal(claimed.rewardText, '25.000000');
+
+  // Yesterday's reward must not satisfy today.
+  const stale = mod.projectCheckin([
+    { createdAt: yesterdayNoonBeijing, type: 4, content: '每日签到成功，增加额度 ＄25.000000 额度' },
+  ], now);
+  assert.equal(stale.checkedIn, false, 'the daily bonus is per Beijing day');
+  assert.equal(stale.known, true);
+
+  // A non-check-in row today is not evidence of a claim.
+  const unrelated = mod.projectCheckin([
+    { createdAt: todayNoonBeijing, type: 0, content: 'model call', modelName: 'gpt-6.2-sol' },
+  ], now);
+  assert.equal(unrelated.checkedIn, false);
+});
+
+test('the console client falls over to the proxied origin only for transport or WAF failures', async () => {
+  useHome();
+  const mod = await host();
+  // Point both origins at closed ports: the client must report which endpoint
+  // failed instead of throwing, and must not treat "unreachable" as "no data".
+  const snap = await mod.fetchConsoleSnapshot({
+    endpoint: 'http://127.0.0.1:1/v1',
+    dashboardBaseUrl: 'http://127.0.0.1:2',
+    proxyUrl: 'direct',
+    directEndpoints: 'always',
+    credentials: { accountToken: 'token' },
+    userAgent: 'pi (test)',
+    timeoutMs: 4000,
+  });
+  assert.equal(snap.ok, false);
+  assert.ok(snap.errors['status@http://127.0.0.1:1'], 'the first origin failure is recorded');
+  assert.ok(snap.errors['status@http://127.0.0.1:2'], 'the failover origin failure is recorded too');
 });
 
 
