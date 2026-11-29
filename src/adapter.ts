@@ -449,16 +449,18 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
       }
     }
 
-    // 空流判定：没有任何内容块（text/reasoning/tool-call 的 start 或 delta），
-    // 也没有 error/aborted 终止 —— 上游 200 但什么都没给。
-    // 注意按协议计数：Anthropic 的 block-start 才是内容证据；chat/completions 的
-    // usage 帧不算。只有 responses 协议在实践中观察到过静默挂断，因此只有它
+    // 空流判定：没有任何**实质**内容 —— 上游 200 但什么都没给，或只吐了
+    // 加密推理块（relay 的 reasoning item 没有明文摘要，对用户等于空白）。
+    // 实测（2026-11-29 12:51 的真实回合）：299 工具载荷下上游回 completed，
+    // blocks 只有 reasoning —— 用户看到的仍是「啥回复都没有」。
+    // 注意按协议计数：只有 responses 协议在实践中观察到过静默挂断，因此只有它
     // 触发降级重发，避免协议解析差异造成误降级。
-    const hasContent = chunks.some((c) =>
-      c.type === 'block-start' || c.type === 'text-delta' || c.type === 'reasoning-delta'
-      || c.type === 'tool-call-delta' || c.type === 'block-end'
+    const hasUsableText = chunks.some((c) =>
+      (c.type === 'text-delta' && c.text)
+      || (c.type === 'tool-call-delta')
+      || (c.type === 'block-end' && (c.block.type === 'text' || c.block.type === 'tool-call'))
       || c.type === 'finish' && (c.reason.kind === 'error' || c.reason.kind === 'aborted'));
-    if (!hasContent && protocol === 'responses' && (options.tools?.length ?? 0) > 0 && !this.degradedRetries.has(AgentRouterLlmAdapter.retryKeyOf(options))) {
+    if (!hasUsableText && protocol === 'responses' && (options.tools?.length ?? 0) > 0 && !this.degradedRetries.has(AgentRouterLlmAdapter.retryKeyOf(options))) {
       // 降级重发：不带工具。模型至少能给出文字回答，而不是一轮空白。
       // 每个请求只降级一次，防止 299 工具 × 每回合都白打两发。
       this.degradedRetries.add(AgentRouterLlmAdapter.retryKeyOf(options));
@@ -474,9 +476,9 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
         this.degradedRetries.delete(AgentRouterLlmAdapter.retryKeyOf(options));
       }
     }
-    if (!hasContent) {
+    if (!hasUsableText) {
       this.logger?.warn?.(
-        `AgentRouter 上游返回了零内容的流（HTTP 200，模型 ${options.model}）。` +
+        `AgentRouter 上游返回了零可用内容的流（HTTP 200，模型 ${options.model}）。` +
         '通常是上游渠道瞬时故障；若持续出现，请检查该模型是否仍在售。',
       );
     }

@@ -1334,6 +1334,36 @@ test('an oversized tools segment is trimmed to the byte budget', async () => {
   assert.deepEqual(names, sorted, 'kept tools stay in declaration order');
 });
 
+test('a reasoning-only Responses stream also degrades — encrypted thinking is not an answer', async () => {
+  // The 12:51 failure: upstream ran the model, streamed a reasoning item
+  // (encrypted_content only, no plaintext summary), completed with no text and
+  // no tool calls. The user saw an empty turn. Reasoning blocks must not count
+  // as usable output for the relay's own protocol, where reasoning never
+  // carries plaintext.
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+  const sse = [
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'rs1', type: 'reasoning', summary: [], encrypted_content: null, status: 'in_progress' } },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'rs1', type: 'reasoning', summary: [], encrypted_content: 'gAAAA-enc', status: 'completed' } },
+    { type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 40, output_tokens: 12, total_tokens: 52 } } },
+  ].map((d) => `data: ${JSON.stringify(d)}\n\n`).join('');
+  script = [{ raw: sse, persist: true, status: 200, contentType: 'text/event-stream' }];
+
+  const chunks = await collectStream(adapter.stream({
+    model: 'gpt-6.2-astra',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 'ping', description: 'x', parameters: { type: 'object', properties: {} } }],
+  }));
+
+  const dispatches = seen.filter((s) => s.url.endsWith('/responses'));
+  assert.ok(dispatches.length >= 2, 'reasoning-only output must trigger the degraded retry');
+  const second = JSON.parse(dispatches.at(-1).body);
+  assert.equal(second.tools, undefined, 'the retry goes out without tools');
+  const finish = chunks.find((c) => c.type === 'finish');
+  assert.ok(finish, 'the turn still terminates');
+});
+
 test('a Responses stream that returns zero content degrades to a tool-less retry', async () => {
   useHome();
   const mod = await host();
