@@ -568,7 +568,10 @@ function modelPicker(t: LocaleReader, state: Record<string, any>, props: Record<
   const toggle = (id: string, checked: boolean) => {
     const next = selected.filter((s) => String(s).toLowerCase() !== id.toLowerCase());
     if (checked) next.push(id);
-    props.edit('customModels', next);
+    // `edit()` 只接受**字符串**：其余控件传的都是文本（true → 'true'），
+    // 这个字段的结构化转换由 spec.parse 完成 —— 直接把数组交给 edit 会被丢弃，
+    // 表现就是「勾了没反应」。
+    props.edit('customModels', next.join('\n'));
   };
 
   return h('div', { key: 'models', style: { margin: '10px 0' } },
@@ -753,9 +756,10 @@ class AgentRouterCardController {
       // 里面的 text，直接塞整个对象就会渲染成 [object Object]。
       customModelsText: (this.form.field('customModels') as { text?: string })?.text ?? '',
       // 勾选列表需要的是「数组本身」，不是草稿文本：草稿是逗号/换行串。
+      // 草稿优先 —— 勾了一下之后必须立刻看到状态变化，而保存前 live 值还是旧的。
       customModelsValue: (() => {
         const staged = this.form.field('customModels') as { text?: string };
-        if (typeof staged?.text === 'string' && staged.text !== '') {
+        if (typeof staged?.text === 'string') {
           return staged.text.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
         }
         const live = this.read('customModels');

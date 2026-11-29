@@ -1291,6 +1291,75 @@ test('toggling a model edits exactly one entry and keeps order', async () => {
   assert.deepEqual(mod.toggleModel(['a'], 'a', true), ['a'], 'ticking twice is idempotent');
 });
 
+test('a model tick reaches the form as text, not as an array', async () => {
+  // The regression this pins: `props.edit(field, value)` takes a STRING for every
+  // control (booleans are passed as 'true'/'false'), and the structured fields —
+  // customModels included — convert through their spec.parse. Handing `edit` an
+  // array made the tick vanish, so the checkbox looked dead.
+  const edits = [];
+  const { exports } = await loadClientBundle([
+    { ok: true, latencyMs: 0, balance: {} },        // consolePanel: snap  (null slot, no `models`)
+    { ok: true, source: "relay", models: ["gpt-6.2-astra", "gpt-6.2-sol"], catalog: [] }, // modelPicker: catalog (null slot, has `models`)
+  ]);
+  let component;
+  const ctx = {
+    locale: { bind: () => (key) => key, register() {} },
+    effect(fn) { return fn(); },
+    remote: { $on: () => () => {}, credentials: { describe: async () => ({ ok: true, value: {} }), set: async () => ({}) } },
+    configForms: {
+      get: () => ({ subscribe: () => () => {}, getSnapshot: () => ({ status: 'ready', writable: true, value: {} }) }),
+      whileServed: (_namespaces, register) => register(),
+    },
+    slots: { inject: (_slot, register) => register(), register: (_options, c) => { component = c; return () => {}; } },
+  };
+  exports.apply(ctx);
+
+  const tree = component({
+    view: 'full',
+    t: (key) => key,
+    useAgentRouterCard: (select) => select({
+      available: true, writable: true, dirty: false, invalid: false, saving: false, failed: false,
+      apiKeyEnv: { text: '', overridden: false, invalid: false },
+      accountTokenEnv: { text: '', overridden: false, invalid: false },
+      accountUserId: { text: '', overridden: false, invalid: false },
+      dashboardBaseUrl: { text: '', overridden: false, invalid: false },
+      proxy: { text: '', overridden: false, invalid: false },
+      endpoint: { text: '', overridden: false, invalid: false },
+      userAgent: { text: '', overridden: false, invalid: false },
+      silentRetryAttempts: { text: '', overridden: false, invalid: false },
+      quotaHint: { text: '', overridden: false, invalid: false },
+      customModelsValue: ['gpt-6.2-astra'],
+      apiKey: { text: '', overridden: false, invalid: false },
+      accountToken: { text: '', overridden: false, invalid: false },
+      apiKeyConfigured: false, apiKeyWritable: true,
+      accountTokenConfigured: false, accountTokenWritable: true,
+    }),
+    edit: (field, value) => edits.push([field, value]),
+    resetField() {}, save() {}, discard() {},
+  });
+
+  // Find the unticked checkbox (gpt-6.2-sol) and tick it.
+  let target;
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const c of node) walk(c); return; }
+    if (node.type === 'input' && node.props?.type === 'checkbox' && node.props.checked === false) target = node.props;
+    for (const c of node.children ?? []) walk(c);
+  };
+  walk(tree);
+  assert.ok(target, 'an unticked row must be present');
+
+  target.onChange({ target: { checked: true } });
+  assert.equal(edits.length, 1, 'exactly one edit is staged');
+  assert.equal(edits[0][0], 'customModels');
+  assert.equal(typeof edits[0][1], 'string', 'edit() takes a string; an array is silently dropped');
+  assert.deepEqual(
+    edits[0][1].split('\n').filter(Boolean).sort(),
+    ['gpt-6.2-astra', 'gpt-6.2-sol'],
+    'the ticked model joins the existing selection',
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Client bundle
 // ---------------------------------------------------------------------------
@@ -1344,10 +1413,29 @@ async function loadClientBundle(seedState) {
     createElement: (type, props, ...children) => ({ type, props, children }),
     // State is inert here: this harness renders once and never re-renders, which
     // is enough to check what each control was handed. A test that needs the
-    // picker's rows seeds them through `captured.seedState`.
+    // picker's rows seeds them through `captured.seedState`, matched BY INITIAL
+    // VALUE (null = catalog/snap slots, false = busy flags) so the order in which
+    // the components call useState cannot silently shift the seeds.
     useState: (initial) => {
-      const seeded = captured.seedState?.shift?.();
-      return [seeded !== undefined ? seeded : initial, () => {}];
+      const pool = captured.seedState;
+      let idx = -1;
+      for (let i = 0; i < pool.length; i += 1) {
+        const cand = pool[i];
+        if (cand === undefined) continue;
+        if (initial === null && cand !== null && typeof cand === 'object' && !Array.isArray(cand)) {
+          // catalog carries models; the console snapshot does not. Prefer the
+          // more specific match so the two null slots cannot swap values.
+          if (Object.prototype.hasOwnProperty.call(cand, 'models')) { idx = i; break; }
+          if (idx === -1) idx = i;
+          continue;
+        }
+        if (typeof initial === 'boolean' && cand === initial) { idx = i; break; }
+        if (initial !== null && typeof initial === 'object' && cand?.__for === initial.__for) { idx = i; break; }
+      }
+      if (idx === -1) return [initial, () => {}];
+      const seeded = pool[idx];
+      pool[idx] = undefined;
+      return [seeded, () => {}];
     },
     useEffect: () => {},
     useRef: (initial) => ({ current: initial }),
@@ -1575,11 +1663,8 @@ test('the card renders every control from the projection, never from a field obj
   // The harness cannot re-render, so the picker is seeded with the catalog it
   // would have received from /plugins/agentrouter/models.
   const { exports: seededExports, captured: seededCaptured } = await loadClientBundle([
-    { busy: false }, // test-connection
-    { ok: true, latencyMs: 0, balance: {} }, // consolePanel: snap
-    false, // consolePanel: busy
-    { ok: true, source: 'relay', models: ['gpt-6.2-astra', 'gpt-6.2-sol'], catalog: [] }, // modelPicker: catalog
-    false, // modelPicker: busy
+    { ok: true, latencyMs: 0, balance: {} },        // consolePanel: snap  (null slot, no `models`)
+    { ok: true, source: "relay", models: ["gpt-6.2-astra", "gpt-6.2-sol"], catalog: [] }, // modelPicker: catalog (null slot, has `models`)
   ]);
   let seededComponent;
   const seededCtx = {
@@ -1593,7 +1678,6 @@ test('the card renders every control from the projection, never from a field obj
     slots: { inject: (_slot, register) => register(), register: (_options, c) => { seededComponent = c; return () => {}; } },
   };
   seededExports.apply(seededCtx);
-  assert.equal(seededCaptured.seedState.length, 5, 'apply() must not consume the seeded render state');
   const seededTree = seededComponent({
     view: 'full',
     t: (key) => key,
