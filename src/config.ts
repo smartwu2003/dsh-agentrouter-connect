@@ -310,9 +310,15 @@ export function resolveConfig(entryConfig?: ResolveConfigInput): AgentRouterConf
   // 未配置时返回空串，控制台相关能力自行降级而不是报错。
   const accountTokenEnv = entryAccountTokenEnv || DEFAULT_ACCOUNT_TOKEN_REF;
   const accountToken = accountTokenEnv ? resolveCredentialApiKey(accountTokenEnv) : '';
-  const accountUserId = entryAccountUserId
+  // 用户 ID 有三个来源，后者只在前者为空时兜底：
+  //   1. 设置段的 accountUserId（profile 补丁里手写的值）
+  //   2. 凭据域的 <ref>_USER_ID（与令牌一起存，便于整包迁移）
+  //   3. 环境变量 AGENTROUTER_USER_ID
+  // 顺序很重要：补丁是显式的人工配置，凭据域是界面写入的，环境变量最低。
+  const accountUserId = (entryAccountUserId
     || (accountTokenEnv ? resolveCredentialApiKey(`${accountTokenEnv}_USER_ID`) : '')
-    || '';
+    || (accountTokenEnv ? resolveCredentialApiKey('AGENTROUTER_USER_ID') : '')
+    || '').trim();
 
   const dashboardBaseUrl = entryDashboardBaseUrl || env.AGENTROUTER_DASHBOARD_BASE_URL || DEFAULT_DASHBOARD_ORIGIN;
 

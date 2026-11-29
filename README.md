@@ -181,7 +181,7 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 | `proxy` | 文本 | `http://127.0.0.1:7897` | 上游代理；`direct` 表示直连。**不支持 SOCKS**，保存时会校验 |
 | `endpoint` | 文本 | `https://ps.air-outer.com/v1` | 中转站端点（国内源站直连可达） |
 | `userAgent` | 文本 | 空 → `pi (平台 版本; 架构)` | 客户端标识；留空即官方支持的取值 |
-| `customModels` | 文本（一行一个） | 空 → 中转站实测缓存 → 内置种子表 | 模型 id 列表 |
+| `customModels` | 勾选列表 | 空 → 中转站实测缓存 → 内置种子表 | 模型 id 列表（界面上是 checkbox，不是文本框） |
 | `directEndpoints` | 三选一 | `auto` | `auto` 国内直连其余走代理 / `always` 全部直连 / `none` 全部走代理 |
 | `protocolPreference` | 三选一 | `responses-first` | 协议择优策略：`responses-first` / `openai-first` / `anthropic-first` |
 | `autoRefreshModels` | 开关 | 开 | 启动时用 `/v1/models` 刷新模型目录 |
@@ -207,6 +207,22 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 
 这不是密钥错了，而是**用错了一套凭据**。两套都在设置卡片里填，都只写不回读。
 
+### 模型列表是勾选的，不是手打的
+
+设置卡片里的模型区是一张**勾选表**，不是文本框：
+
+- 打开卡片会自动拉一次在售列表，也可以点「刷新」重取；
+- 每行显示 `模型 id · 协议 · 上下文/输出上限`，勾选的模型才进入模型选择器；
+- 中转站已上线但你没勾的模型照样列出（灰一点、不勾）——「上游有」和「在 DSH 里启用」是两个问题；
+- 你勾过但中转站当前不在售的模型**保持可见且保持勾选**（标「未在售」），不会因为一次目录抖动就被悄悄删掉。
+
+数据来源优先用控制台的 `/api/user/models`（账号可用模型，需要系统令牌），
+没配令牌时回退到 `/v1/models`（只需要推理密钥）。两者都由 Host 半边去取——
+中转站按 User-Agent 放行客户端，浏览器发不出那个头。
+
+> **为什么不用文本框？** 中转站目录轮换很快，手打的列表会静默过期：
+> 一个多月前写进去的 id 会让模型选择器一直提供早已下线的模型，而不报任何错。
+
 > **为什么没有「逐模型协议」下拉框？** schemastery 拒绝「volatile 字段嵌套在 volatile
 > 字段内部」，而按模型覆盖表的键是动态的（`z.dict`），因此它无法作为可热改字段暴露。
 > 需要逐模型控制时，直接在 `~/.dsh/agentrouter/config.json` 里写
@@ -229,6 +245,7 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 ```
 POST /plugins/agentrouter/test      # 连通性：GET /v1/models
 POST /plugins/agentrouter/console   # 控制台快照：余额/用量/签到/公告/模型
+POST /plugins/agentrouter/models    # 在售模型列表（给勾选表用）
 ```
 
 两者都按当前**已保存**的配置发请求，返回 JSON。之所以需要服务端参与：中转站要求

@@ -18,13 +18,14 @@ import {
   dropLegacyApiKeyIfSuperseded,
   hasLegacyApiKey,
   credentialApiKey,
+  saveConfig,
   DEFAULT_QUOTA_HINT,
   DEFAULT_API_KEY_REF,
   DEFAULT_ACCOUNT_TOKEN_REF,
   DEFAULT_DASHBOARD_ORIGIN,
   type AgentRouterConfig,
 } from './config.ts';
-import { validateProxyUrl, testConnection, getAgentRouterUserAgent } from './net.ts';
+import { validateProxyUrl, testConnection, fetchRelayModels, getAgentRouterUserAgent } from './net.ts';
 import { fetchConsoleSnapshot } from './console.ts';
 import {
   AgentRouterLlmAdapter,
@@ -84,6 +85,7 @@ export {
   type ConsoleClientOptions,
   type ConsoleCredentials,
 } from './console.ts';
+export { buildModelRows, toggleModel, type ModelRowView } from './model-picker.ts';
 
 export const name = 'llm-agentrouter';
 export const inject = ['llm'];
@@ -327,6 +329,89 @@ function registerDiagnostics(
       },
     });
     disposers.push(disconnectConsole);
+
+    // 模型目录：给设置卡片的勾选列表用。
+    // 必须走服务端：中转站按 User-Agent 放行客户端，浏览器发不出该头。
+    // 顺带把结果写回缓存，这样「刷新」不只是刷新界面，也让下次启动有新鲜数据。
+    const disconnectModels = register({
+      kind: 'exact',
+      path: '/plugins/agentrouter/models',
+      handler: (req, res) => {
+        void (async () => {
+          const method = String((req as { method?: unknown }).method ?? 'GET').toUpperCase();
+          if (method !== 'POST') {
+            sendJson(res, 405, { error: 'POST only' });
+            return;
+          }
+          const cfg = liveConfig();
+          if (!cfg.apiKey) {
+            sendJson(res, 200, {
+              ok: false,
+              models: [],
+              message: '尚未配置 API Key，无法读取中转站模型列表。',
+            });
+            return;
+          }
+          try {
+            // 控制台接口优先：它报告的是账号可用的模型，比 /v1/models 更准。
+            const snapshot = await fetchConsoleSnapshot({
+              endpoint: cfg.endpoint,
+              dashboardBaseUrl: cfg.dashboardBaseUrl,
+              proxyUrl: cfg.proxyUrl,
+              directEndpoints: cfg.directEndpoints,
+              credentials: { accountToken: cfg.accountToken, userId: cfg.accountUserId },
+              userAgent: cfg.userAgent || getAgentRouterUserAgent(),
+              logger: liveLogger,
+              timeoutMs: 15000,
+            });
+            let ids = snapshot.models ?? [];
+            let source = 'console';
+
+            // 没配系统令牌时退回 /v1/models —— 它只需要推理密钥。
+            if (ids.length === 0) {
+              ids = await fetchRelayModels({
+                endpoint: cfg.endpoint,
+                apiKey: cfg.apiKey,
+                proxyUrl: cfg.proxyUrl,
+                userAgent: cfg.userAgent,
+                directMode: cfg.directEndpoints,
+              });
+              source = 'relay';
+            }
+
+            if (ids.length > 0) {
+              const cached = cfg.relayModels ?? [];
+              const unchanged = cached.length === ids.length && ids.every((id) => cached.includes(id));
+              if (!unchanged) {
+                saveConfig({ relayModels: ids, modelCatalogSyncedAt: new Date().toISOString() });
+              }
+            }
+
+            const active = effectiveModels(cfg);
+            sendJson(res, 200, {
+              ok: ids.length > 0,
+              source,
+              models: ids,
+              catalog: active.map((m) => ({
+                id: m.id,
+                name: m.name,
+                contextWindow: m.contextWindow,
+                maxTokens: m.maxTokens,
+                protocols: m.protocols ?? ['responses'],
+              })),
+              syncedAt: new Date().toISOString(),
+            });
+          } catch (e: any) {
+            sendJson(res, 200, {
+              ok: false,
+              models: [],
+              message: e?.message || String(e),
+            });
+          }
+        })();
+      },
+    });
+    disposers.push(disconnectModels);
 
     return () => {
       for (const dispose of disposers) {

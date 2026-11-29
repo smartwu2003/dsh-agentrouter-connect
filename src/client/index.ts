@@ -101,7 +101,14 @@ const zh: Record<string, string> = {
   consoleAnnouncements: '公告',
   consoleErrors: '读取失败的接口',
   models: '模型列表',
-  modelsHint: '一行一个模型 id。留空则用中转站实测缓存，再回落到内置种子表；你填了就以你填的为准。',
+  modelsHint: '点「刷新」从中转站读取当前在售模型，勾选要启用的。勾选结果即时保存到设置。',
+  modelsRefresh: '刷新',
+  modelsRefreshing: '读取中…',
+  modelsEmpty: '还没有模型列表。点上方「刷新」从中转站读取。',
+  modelsOffline: ' · 未在售',
+  modelsSelected: '已勾选',
+  modelsSource: '来源',
+  modelsAdvertised: '在售',
   autoRefresh: '启动时同步模型目录',
   autoRefreshHint: '用中转站 /v1/models 的真实在售列表刷新上面的模型列表。',
   silentRetry: '渠道抖动自动重发',
@@ -175,7 +182,14 @@ const en: Record<string, string> = {
   consoleAnnouncements: 'Announcements',
   consoleErrors: 'Endpoints that failed',
   models: 'Model list',
-  modelsHint: 'One model id per line. Blank falls back to the relay-verified cache, then to the built-in seed list; anything you type wins.',
+  modelsHint: 'Press Refresh to read the models the relay serves right now, then tick the ones you want. Ticks save straight into the settings.',
+  modelsRefresh: 'Refresh',
+  modelsRefreshing: 'Reading…',
+  modelsEmpty: 'No model list yet. Press Refresh above to read it from the relay.',
+  modelsOffline: ' · not served',
+  modelsSelected: 'Selected',
+  modelsSource: 'Source',
+  modelsAdvertised: 'Served',
   autoRefresh: 'Sync the catalog at startup',
   autoRefreshHint: "Refresh the list above from the relay's real /v1/models answer.",
   silentRetry: 'Re-send channel flapping',
@@ -318,22 +332,7 @@ function AgentRouterCard(props: Record<string, any>): unknown {
       }),
       h('p', { style: { fontSize: '11px', opacity: 0.7, marginTop: '4px' } }, t('preferenceHint')),
     ),
-    h('div', { key: 'models', style: { margin: '10px 0' } },
-      h('label', {
-        htmlFor: 'plugin-config-agentrouter-models',
-        style: { display: 'block', fontWeight: 600, fontSize: '12px', marginBottom: '4px' },
-      }, t('models')),
-      h('textarea', {
-        id: 'plugin-config-agentrouter-models',
-        value: state.customModelsText ?? '',
-        placeholder: t('modelsPlaceholder'),
-        disabled,
-        rows: 6,
-        style: { width: '100%', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: '12px', boxSizing: 'border-box' },
-        onChange: (event: { target: { value: string } }) => props.edit('customModels', event.target.value),
-      }),
-      h('p', { style: { fontSize: '11px', opacity: 0.7, marginTop: '4px' } }, t('modelsHint')),
-    ),
+    modelPicker(t, state, props),
     h('div', { key: 'autoRefresh', style: { display: 'flex', alignItems: 'center', gap: '8px', margin: '10px 0' } },
       h(P.Switch, {
         checked: state.autoRefreshValue === true,
@@ -512,6 +511,129 @@ function consolePanel(t: LocaleReader, state: Record<string, any>) {
   );
 }
 
+/**
+ * 模型勾选列表。
+ *
+ * 与 WorkBuddy 卡片同一套做法：点「刷新」由 Host 半边读中转站的实时在售列表
+ * （浏览器发不出中转站要求的 User-Agent），每个模型一行 checkbox，勾选结果
+ * 写回 `customModels` —— 它仍然是唯一的持久值，勾选框只是它的另一种编辑器。
+ *
+ * 中转站已上线但用户没勾的模型照样列出来（灰一点、不勾），因为「上游有」和
+ * 「在 DSH 里启用」是两个不同的问题。
+ * @param t - 字典读取器。
+ * @param state - 卡片状态投影。
+ * @param props - 表单动作。
+ * @returns 列表元素。
+ */
+function modelPicker(t: LocaleReader, state: Record<string, any>, props: Record<string, any>) {
+  const [catalog, setCatalog] = R.useState<any>(null);
+  const [busy, setBusy] = R.useState(false);
+  const disabled = !state.writable;
+
+  const refresh = () => {
+    setBusy(true);
+    void (async () => {
+      try {
+        const res = await fetch('/plugins/agentrouter/models', { method: 'POST' });
+        setCatalog(await res.json());
+      } catch (e: any) {
+        setCatalog({ ok: false, models: [], message: e?.message || '请求失败' });
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  // 打开卡片就自动拉一次：不然首次进来是一片空白，用户不知道要按「刷新」。
+  // 失败不重试 —— 按钮还在，用户可以直接再来一次。
+  R.useEffect(() => { refresh(); }, []);
+
+  const selected: string[] = Array.isArray(state.customModelsValue) ? state.customModelsValue : [];
+  const selectedSet = new Set(selected.map((s) => String(s).toLowerCase()));
+  const advertised: string[] = Array.isArray(catalog?.models) ? catalog.models : [];
+  const metaById = new Map<string, any>(
+    (Array.isArray(catalog?.catalog) ? catalog.catalog : []).map((m: any) => [String(m.id).toLowerCase(), m]),
+  );
+
+  // 行 = 上游在售 ∪ 用户已选；保持「在售」的顺序，已选但已下线的追加在后面。
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const id of [...advertised, ...selected]) {
+    const key = String(id).toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    ids.push(String(id));
+  }
+
+  const toggle = (id: string, checked: boolean) => {
+    const next = selected.filter((s) => String(s).toLowerCase() !== id.toLowerCase());
+    if (checked) next.push(id);
+    props.edit('customModels', next);
+  };
+
+  return h('div', { key: 'models', style: { margin: '10px 0' } },
+    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' } },
+      h('label', { style: { fontWeight: 600, fontSize: '12px' } }, t('models')),
+      h('button', { type: 'button', disabled: busy, onClick: refresh }, busy ? t('modelsRefreshing') : t('modelsRefresh')),
+    ),
+    h('p', { style: { fontSize: '11px', opacity: 0.7, margin: '0 0 6px' } }, t('modelsHint')),
+
+    catalog && catalog.ok === false && catalog.message
+      ? h('p', { style: { fontSize: '11px', color: '#991b1b' } }, catalog.message)
+      : null,
+
+    ids.length === 0
+      ? h('p', { style: { fontSize: '11px', opacity: 0.6 } }, t('modelsEmpty'))
+      : h('div', {
+          style: {
+            maxHeight: '240px',
+            overflowY: 'auto',
+            border: '1px solid rgba(128,128,128,0.25)',
+            borderRadius: '6px',
+            padding: '4px 8px',
+          },
+        },
+          ...ids.map((id) => {
+            const meta = metaById.get(id.toLowerCase());
+            const checked = selectedSet.has(id.toLowerCase());
+            const offline = advertised.length > 0 && !advertised.some((a) => a.toLowerCase() === id.toLowerCase());
+            const caps = meta
+              ? ` · ${Math.round((meta.contextWindow ?? 0) / 1000)}k/${Math.round((meta.maxTokens ?? 0) / 1000)}k`
+              : '';
+            return h('label', {
+              key: id,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '3px 0',
+                fontSize: '12px',
+                opacity: offline ? 0.55 : 1,
+                cursor: disabled ? 'default' : 'pointer',
+              },
+            },
+              h('input', {
+                type: 'checkbox',
+                id: `plugin-config-agentrouter-model-${id}`,
+                checked,
+                disabled,
+                style: { accentColor: '#3b82f6', width: '14px', height: '14px', margin: 0 },
+                onChange: (event: { target: { checked: boolean } }) => toggle(id, event.target.checked),
+              }),
+              h('span', { style: { flex: '1 1 auto' } }, id),
+              h('span', { style: { fontSize: '10px', opacity: 0.55, whiteSpace: 'nowrap' } },
+                `${(meta?.protocols ?? []).join('/')}${caps}${offline ? t('modelsOffline') : ''}`),
+            );
+          }),
+        ),
+
+    h('p', { style: { fontSize: '10px', opacity: 0.5, marginTop: '4px' } },
+      `${t('modelsSelected')}：${selected.length}` +
+        (catalog?.source ? ` · ${t('modelsSource')}：${catalog.source === 'console' ? 'console' : '/v1/models'}` : '') +
+        (advertised.length ? ` · ${t('modelsAdvertised')}：${advertised.length}` : '')),
+  );
+}
+
 /** 用一段纯 SVG 折线画出用量趋势，避免引入图表依赖。 */
 function sparkline(series: Array<{ quota: number }>) {
   const w = 280;
@@ -630,6 +752,15 @@ class AgentRouterCardController {
       // `form.field()` 返回 { text, overridden, invalid } —— textarea 需要的是
       // 里面的 text，直接塞整个对象就会渲染成 [object Object]。
       customModelsText: (this.form.field('customModels') as { text?: string })?.text ?? '',
+      // 勾选列表需要的是「数组本身」，不是草稿文本：草稿是逗号/换行串。
+      customModelsValue: (() => {
+        const staged = this.form.field('customModels') as { text?: string };
+        if (typeof staged?.text === 'string' && staged.text !== '') {
+          return staged.text.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+        }
+        const live = this.read('customModels');
+        return Array.isArray(live) ? live : [];
+      })(),
       // 开关/分段控件需要原始值而不是草稿文本，因此单独投影一份。
       autoRefreshValue: this.currentBoolean('autoRefreshModels', true),
       silentRetryValue: this.currentBoolean('silentRetry', true),

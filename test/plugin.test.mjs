@@ -1156,8 +1156,8 @@ test('the only HTTP route is the parameter-free connectivity probe', async () =>
     await mod.apply(ctx, runtimeSection({ autoRefreshModels: false }));
     assert.deepEqual(
       [...routes.keys()].sort(),
-      ['/plugins/agentrouter/console', '/plugins/agentrouter/test'],
-      'both diagnostic routes are parameter-free',
+      ['/plugins/agentrouter/console', '/plugins/agentrouter/models', '/plugins/agentrouter/test'],
+      'every diagnostic route is parameter-free',
     );
 
     const route = routes.get('/plugins/agentrouter/test');
@@ -1258,6 +1258,40 @@ test('the console client falls over to the proxied origin only for transport or 
 
 
 // ---------------------------------------------------------------------------
+// Model picker
+// ---------------------------------------------------------------------------
+
+test('the picker unions the served catalog with the user selection', async () => {
+  const mod = await host();
+  const rows = mod.buildModelRows(
+    ['gpt-6.2-sol'],
+    ['gpt-6.2-astra', 'gpt-6.2-sol'],
+    mod.AGENTROUTER_DEFAULT_MODELS,
+  );
+  assert.deepEqual(rows.map((r) => r.id), ['gpt-6.2-astra', 'gpt-6.2-sol'], 'served order wins');
+  assert.equal(rows.find((r) => r.id === 'gpt-6.2-sol').checked, true);
+  assert.equal(rows.find((r) => r.id === 'gpt-6.2-astra').checked, false);
+  assert.ok(rows.every((r) => r.available), 'both are served');
+
+  // A selected id the relay no longer serves must stay visible and checked, so
+  // a temporarily missing model is never silently dropped from the selection.
+  const stale = mod.buildModelRows(['gpt-5.6-sol'], ['gpt-6.2-astra'], mod.AGENTROUTER_DEFAULT_MODELS);
+  const row = stale.find((r) => r.id === 'gpt-5.6-sol');
+  assert.ok(row, 'a retired but selected model is still listed');
+  assert.equal(row.checked, true);
+  assert.equal(row.available, false, 'and flagged as not served');
+});
+
+test('toggling a model edits exactly one entry and keeps order', async () => {
+  const mod = await host();
+  assert.deepEqual(mod.toggleModel(['a', 'b'], 'c', true), ['a', 'b', 'c'], 'ticks append');
+  assert.deepEqual(mod.toggleModel(['a', 'b'], 'a', false), ['b'], 'unticks remove');
+  assert.deepEqual(mod.toggleModel(['a'], 'A', false), [], 'case-insensitive removal');
+  assert.deepEqual(mod.toggleModel([], 'x', true), ['x']);
+  assert.deepEqual(mod.toggleModel(['a'], 'a', true), ['a'], 'ticking twice is idempotent');
+});
+
+// ---------------------------------------------------------------------------
 // Client bundle
 // ---------------------------------------------------------------------------
 
@@ -1271,8 +1305,8 @@ test('the console client falls over to the proxied origin only for transport or 
  * @returns the captured registration plus a fake primitives surface that
  *   records the field specs the page hands the shared form model.
  */
-async function loadClientBundle() {
-  const captured = { registration: undefined, specs: undefined, secrets: undefined };
+async function loadClientBundle(seedState) {
+  const captured = { registration: undefined, specs: undefined, secrets: undefined, seedState: seedState ? [...seedState] : [] };
   const primitives = {
     SettingsForm: (props) => ({ kind: 'form', props }),
     SettingsValueField: (props) => ({ kind: 'value', props }),
@@ -1308,7 +1342,13 @@ async function loadClientBundle() {
   };
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
-    useState: (initial) => [initial, () => {}],
+    // State is inert here: this harness renders once and never re-renders, which
+    // is enough to check what each control was handed. A test that needs the
+    // picker's rows seeds them through `captured.seedState`.
+    useState: (initial) => {
+      const seeded = captured.seedState?.shift?.();
+      return [seeded !== undefined ? seeded : initial, () => {}];
+    },
     useEffect: () => {},
     useRef: (initial) => ({ current: initial }),
   };
@@ -1529,11 +1569,61 @@ test('the card renders every control from the projection, never from a field obj
   };
   walk(tree);
 
-  const models = found.get('plugin-config-agentrouter-models');
-  assert.ok(models, 'the model list textarea must be rendered');
-  assert.equal(typeof models.value, 'string', 'a textarea value must be a string, not a field object');
-  assert.equal(models.value, '');
-  assert.ok(!String(models.value).includes('[object'), 'and never stringify an object into the control');
+  // The model list is now a checkbox picker, not a textarea: every row must be
+  // driven from the array projection, and every checkbox's `checked` must be a
+  // real boolean (a field object there would silently render as `checked`).
+  // The harness cannot re-render, so the picker is seeded with the catalog it
+  // would have received from /plugins/agentrouter/models.
+  const { exports: seededExports, captured: seededCaptured } = await loadClientBundle([
+    { busy: false }, // test-connection
+    { ok: true, latencyMs: 0, balance: {} }, // consolePanel: snap
+    false, // consolePanel: busy
+    { ok: true, source: 'relay', models: ['gpt-6.2-astra', 'gpt-6.2-sol'], catalog: [] }, // modelPicker: catalog
+    false, // modelPicker: busy
+  ]);
+  let seededComponent;
+  const seededCtx = {
+    locale: { bind: () => (key) => key, register() {} },
+    effect(fn) { return fn(); },
+    remote: { $on: () => () => {}, credentials: { describe: async () => ({ ok: true, value: {} }), set: async () => ({}) } },
+    configForms: {
+      get: () => ({ subscribe: () => () => {}, getSnapshot: () => ({ status: 'ready', writable: true, value: {} }) }),
+      whileServed: (_namespaces, register) => register(),
+    },
+    slots: { inject: (_slot, register) => register(), register: (_options, c) => { seededComponent = c; return () => {}; } },
+  };
+  seededExports.apply(seededCtx);
+  assert.equal(seededCaptured.seedState.length, 5, 'apply() must not consume the seeded render state');
+  const seededTree = seededComponent({
+    view: 'full',
+    t: (key) => key,
+    useAgentRouterCard: (select) => select({ ...state, customModelsValue: ['gpt-6.2-astra'] }),
+    edit() {}, resetField() {}, save() {}, discard() {},
+  });
+  const seededFound = new Map();
+  const seededWalk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const child of node) seededWalk(child); return; }
+    if (node.props?.id) seededFound.set(node.props.id, node.props);
+    for (const child of node.children ?? []) seededWalk(child);
+  };
+  seededWalk(seededTree);
+
+  const modelBoxes = [...seededFound.values()].filter((p) => p.type === 'checkbox');
+  assert.ok(modelBoxes.length > 0, 'the model picker must render checkbox rows');
+  for (const box of modelBoxes) {
+    assert.equal(typeof box.checked, 'boolean', 'a checkbox needs a boolean checked, never a field object');
+    assert.ok(!String(box.checked).includes('[object'), 'and never stringify an object into the control');
+  }
+  assert.equal(
+    modelBoxes.filter((b) => b.checked).length,
+    1,
+    'exactly the selected id is ticked',
+  );
+  assert.ok(
+    !found.has('plugin-config-agentrouter-models'),
+    'the free-text model box is gone; the picker replaced it',
+  );
 
   // Two different control contracts live side by side:
   //  - `SettingsValueField` takes the whole field object spread, and reads `.text`;
