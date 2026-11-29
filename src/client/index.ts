@@ -45,6 +45,9 @@ const LOCALE_NS = 'settings.agentrouter';
 /** 凭据引用的兜底名字（与 Host 的 DEFAULT_API_KEY_REF 一致）。 */
 const DEFAULT_API_KEY_REF = 'AGENTROUTER_API_KEY';
 
+/** 控制台系统令牌的兜底引用名（与 Host 的 DEFAULT_ACCOUNT_TOKEN_REF 一致）。 */
+const DEFAULT_ACCOUNT_TOKEN_REF = 'AGENTROUTER_ACCOUNT_TOKEN';
+
 interface LocaleReader {
   (key: string): string;
 }
@@ -58,6 +61,14 @@ const zh: Record<string, string> = {
   apiKeyUnset: '未配置密钥',
   apiKeyEnv: '凭据引用名',
   apiKeyEnvHint: '密钥从这个名字解析：环境变量，或 .credentials.yaml 的 refs 段。默认 AGENTROUTER_API_KEY。',
+  accountToken: '系统令牌（控制台）',
+  accountTokenHint: '官网「个人设置 → 系统令牌」生成。只用于读取余额/用量/签到状态，与推理用的 API Key 是两套凭据。同样只写不回读。',
+  accountTokenSet: '已配置系统令牌',
+  accountTokenUnset: '未配置系统令牌',
+  accountUserId: '控制台用户 ID',
+  accountUserIdHint: '官网个人页 URL 或接口里的数字用户 ID，随系统令牌一起发送（New-Api-User 头）。',
+  dashboardBaseUrl: '控制台备用源站',
+  dashboardBaseUrlHint: '国内源站被 WAF 拦截时切到这里；默认 agentrouter.org，国内需代理。',
   proxy: '网络代理地址',
   proxyHint: 'Clash/Mihomo 的 HTTP 端口，例如 http://127.0.0.1:7897；填 direct 表示直连。不支持 SOCKS。',
   endpoint: 'API 端点',
@@ -124,6 +135,14 @@ const en: Record<string, string> = {
   apiKeyUnset: 'No key is configured',
   apiKeyEnv: 'Credential reference',
   apiKeyEnvHint: 'The name the key is resolved from: an environment variable, or the refs section of .credentials.yaml. Defaults to AGENTROUTER_API_KEY.',
+  accountToken: 'System token (console)',
+  accountTokenHint: 'Create one at Settings → System token on the site. It only reads balance, usage and check-in status; it is a different credential from the inference API key. Write-only, like the key.',
+  accountTokenSet: 'A system token is configured',
+  accountTokenUnset: 'No system token is configured',
+  accountUserId: 'Console user id',
+  accountUserIdHint: 'The numeric user id from the site (sent as New-Api-User alongside the system token).',
+  dashboardBaseUrl: 'Console failover origin',
+  dashboardBaseUrlHint: 'Used when the domestic origin answers a WAF challenge; defaults to agentrouter.org, which needs the proxy.',
   proxy: 'Network proxy',
   proxyHint: 'The Clash/Mihomo HTTP port, e.g. http://127.0.0.1:7897; enter direct to connect directly. SOCKS is not supported.',
   endpoint: 'API endpoint',
@@ -251,6 +270,20 @@ function AgentRouterCard(props: Record<string, any>): unknown {
       onEdit: (text: string) => props.edit('apiKey', text),
     }),
     valueField('apiKeyEnv', t('apiKeyEnv'), t('apiKeyEnvHint')),
+    // 控制台系统令牌：与推理密钥分开的第二个凭据。官网 /api/* 只认它。
+    h(P.SettingsSecretField, {
+      key: 'accountToken',
+      id: 'plugin-config-agentrouter-account-token',
+      label: t('accountToken'),
+      hint: t('accountTokenHint'),
+      disabled: !state.accountTokenWritable,
+      text: state.accountToken?.text ?? '',
+      configured: state.accountTokenConfigured,
+      stateLabel: state.accountTokenConfigured ? t('accountTokenSet') : t('accountTokenUnset'),
+      onEdit: (text: string) => props.edit('accountToken', text),
+    }),
+    valueField('accountUserId', t('accountUserId'), t('accountUserIdHint')),
+    valueField('dashboardBaseUrl', t('dashboardBaseUrl'), t('dashboardBaseUrlHint')),
     valueField('proxy', t('proxy'), t('proxyHint')),
     valueField('endpoint', t('endpoint'), t('endpointHint')),
     h('div', { key: 'direct', style: { margin: '10px 0' } },
@@ -511,6 +544,8 @@ class AgentRouterCardController {
   form: any;
   store: any;
   credential = { ref: '', configured: false, writable: true };
+  /** 控制台系统令牌的凭据状态（与推理密钥分开追踪）。 */
+  accountCredential = { ref: '', configured: false, writable: true };
   unsubscribe: () => void;
 
   constructor(scope: SettingsScope, ctx: any) {
@@ -520,6 +555,9 @@ class AgentRouterCardController {
       scope,
       [
         liveSpec(P.settingsTextField('apiKeyEnv') as { format: (value: unknown) => string }),
+        liveSpec(P.settingsTextField('accountTokenEnv') as { format: (value: unknown) => string }),
+        liveSpec(P.settingsTextField('accountUserId') as { format: (value: unknown) => string }),
+        liveSpec(P.settingsTextField('dashboardBaseUrl') as { format: (value: unknown) => string }),
         liveSpec(P.settingsTextField('proxy') as { format: (value: unknown) => string }),
         liveSpec(P.settingsTextField('endpoint') as { format: (value: unknown) => string }),
         liveSpec(P.settingsTextField('userAgent') as { format: (value: unknown) => string }),
@@ -559,6 +597,9 @@ class AgentRouterCardController {
       [{
         field: 'apiKey',
         write: (text: string) => this.writeKey(text),
+      }, {
+        field: 'accountToken',
+        write: (text: string) => this.writeAccountToken(text),
       }],
     );
     this.store = this.form.bind(() => this.projection());
@@ -578,6 +619,9 @@ class AgentRouterCardController {
     return {
       ...this.form.shell(),
       apiKeyEnv: this.form.field('apiKeyEnv'),
+      accountTokenEnv: this.form.field('accountTokenEnv'),
+      accountUserId: this.form.field('accountUserId'),
+      dashboardBaseUrl: this.form.field('dashboardBaseUrl'),
       proxy: this.form.field('proxy'),
       endpoint: this.form.field('endpoint'),
       userAgent: this.form.field('userAgent'),
@@ -594,6 +638,9 @@ class AgentRouterCardController {
       apiKey: this.form.field('apiKey'),
       apiKeyConfigured: this.credential.configured,
       apiKeyWritable: this.credential.writable,
+      accountToken: this.form.field('accountToken'),
+      accountTokenConfigured: this.accountCredential.configured,
+      accountTokenWritable: this.accountCredential.writable,
     };
   }
 
@@ -627,22 +674,45 @@ class AgentRouterCardController {
    */
   async readCredential() {
     const ref = refOf(this.scope.getSnapshot());
-    if (ref !== this.credential.ref) {
+    const accountRef = accountRefOf(this.scope.getSnapshot());
+
+    const refChanged = ref !== this.credential.ref || accountRef !== this.accountCredential.ref;
+    if (refChanged) {
       this.credential = { ref, configured: false, writable: true };
+      this.accountCredential = { ref: accountRef, configured: false, writable: true };
       this.store.set(this.projection());
     }
+
     try {
-      const response = await this.ctx.remote.credentials.describe([ref]);
+      // 一次询问两个引用：推理密钥与控制台系统令牌各自独立，一个没配不影响另一个。
+      const response = await this.ctx.remote.credentials.describe([ref, accountRef]);
       if (!response?.ok) return;
+      // 期间用户又改了引用名：这次结果已经过时，丢弃。
       if (ref !== refOf(this.scope.getSnapshot())) return;
+      if (accountRef !== accountRefOf(this.scope.getSnapshot())) return;
+
       const view = response.value?.[ref];
       const next = {
         ref,
         configured: view?.configured ?? false,
         writable: view?.writable ?? true,
       };
-      if (next.configured === this.credential.configured && next.writable === this.credential.writable) return;
+      const accountView = response.value?.[accountRef];
+      const nextAccount = {
+        ref: accountRef,
+        configured: accountView?.configured ?? false,
+        writable: accountView?.writable ?? true,
+      };
+
+      const unchanged =
+        next.configured === this.credential.configured &&
+        next.writable === this.credential.writable &&
+        nextAccount.configured === this.accountCredential.configured &&
+        nextAccount.writable === this.accountCredential.writable;
+      if (unchanged) return;
+
       this.credential = next;
+      this.accountCredential = nextAccount;
       this.store.set(this.projection());
     } catch {
       // 凭据域不可用时保持上一次已知状态。
@@ -664,6 +734,24 @@ class AgentRouterCardController {
     }
     await this.readCredential();
     return this.credential.configured;
+  }
+
+  /**
+   * 写入控制台的系统令牌。
+   *
+   * 与推理密钥分开存：官网 `/api/*` 只认系统令牌，两者混用会让看板一直报
+   * `access token 无效`，而推理又是好的 —— 那种状态最难排查。
+   * @param value - 官网「个人设置 → 系统令牌」生成的值。
+   * @returns 写入后凭据域是否报告已配置。
+   */
+  async writeAccountToken(value: string): Promise<boolean> {
+    try {
+      await this.ctx.remote.credentials.set(accountRefOf(this.scope.getSnapshot()), value);
+    } catch {
+      return false;
+    }
+    await this.readCredential();
+    return this.accountCredential.configured;
   }
 
   dispose() {
@@ -704,6 +792,12 @@ function liveSpec<T extends { format: (value: unknown) => string }>(spec: T): T 
 function refOf(snapshot: { value?: Record<string, unknown> }): string {
   const declared = unwrap<string>(snapshot.value?.apiKeyEnv);
   return typeof declared === 'string' && declared.length > 0 ? declared : DEFAULT_API_KEY_REF;
+}
+
+/** 设置段当前引用的控制台系统令牌名；未声明时用兜底名。 */
+function accountRefOf(snapshot: { value?: Record<string, unknown> }): string {
+  const declared = unwrap<string>(snapshot.value?.accountTokenEnv);
+  return typeof declared === 'string' && declared.length > 0 ? declared : DEFAULT_ACCOUNT_TOKEN_REF;
 }
 
 /**

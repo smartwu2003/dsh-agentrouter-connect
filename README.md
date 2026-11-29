@@ -188,6 +188,24 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 | `silentRetry` | 开关 | 开 | 渠道抖动时由适配器内部重发（请求不再绕本地端口） |
 | `silentRetryAttempts` | 数字 1–10 | `3` | 单次请求的最大发送次数（含首次） |
 | `quotaHint` | 文本 | 见下 | 402 配额错误后追加的提示；留空关闭 |
+| `accountTokenEnv` | 引用名 | `AGENTROUTER_ACCOUNT_TOKEN` | 控制台**系统令牌**的解析来源（与推理密钥分开） |
+| `accountUserId` | 文本 | 空 | 控制台数字用户 ID，随令牌以 `New-Api-User` 头发送 |
+| `dashboardBaseUrl` | 文本 | `https://agentrouter.org` | 控制台备用源站；国内源站被 WAF 拦时切到它（需代理） |
+
+### 两套凭据，别混用
+
+| 凭据 | 用在哪 | 从哪拿 |
+|---|---|---|
+| **API Key**（`sk-...`） | 推理 `/v1/*` | 控制台「令牌」页创建 |
+| **系统令牌** | 官网 `/api/*`（余额/用量/签到/模型） | 「个人设置 → 系统令牌」 |
+
+拿推理的 API Key 去读 `/api/user/self` 会得到：
+
+```
+{"success":false,"message":"无权进行此操作，access token 无效"}
+```
+
+这不是密钥错了，而是**用错了一套凭据**。两套都在设置卡片里填，都只写不回读。
 
 > **为什么没有「逐模型协议」下拉框？** schemastery 拒绝「volatile 字段嵌套在 volatile
 > 字段内部」，而按模型覆盖表的键是动态的（`z.dict`），因此它无法作为可热改字段暴露。
@@ -200,24 +218,25 @@ DSH 在启动时会用 `engines.dsh`（若声明）或这些 peer 区间去校�
 请求使用的值由同一份解析结果产生。
 
 环境变量只在设置段没有提供该字段时兜底（`AGENTROUTER_PROXY` / `AGENTROUTER_ENDPOINT` /
-`AGENTROUTER_API_KEY`）。
+`AGENTROUTER_API_KEY` / `AGENTROUTER_ACCOUNT_TOKEN` / `AGENTROUTER_USER_ID`）。
 
 ---
 
-## 🔌 唯一的 HTTP 接口
+## 🔌 HTTP 接口
 
-设置读写全部走宿主原生通道，插件**不注册任何配置接口**。只保留一个无参数的诊断接口：
+设置读写全部走宿主原生通道，插件**不注册任何配置接口**。只保留两个**无参数**的诊断接口：
 
 ```
-POST /plugins/agentrouter/test
+POST /plugins/agentrouter/test      # 连通性：GET /v1/models
+POST /plugins/agentrouter/console   # 控制台快照：余额/用量/签到/公告/模型
 ```
 
-它按当前**已保存**的配置向上游发一次 `GET /v1/models`，返回
-`{ ok, status, latencyMs, message }`。之所以需要服务端参与：中转站要求
+两者都按当前**已保存**的配置发请求，返回 JSON。之所以需要服务端参与：中转站要求
 `User-Agent` 客户端指纹，而浏览器禁止脚本设置该头 —— 由浏览器直接请求必然被判
-`401 unauthorized client`。
+`401 unauthorized client`；控制台令牌也只存在于服务端凭据域。
 
-该接口不接收端点、代理或密钥参数，也不回传密钥，因此不存在把密钥导向任意主机的可能。
+两个接口都**不接收**端点、代理、密钥或令牌参数，也不回传任何凭据，因此不存在把
+凭据导向任意主机的可能（没有 SSRF 面，也不需要额外鉴权）。
 
 ---
 
@@ -229,12 +248,40 @@ POST /plugins/agentrouter/test
    ```yaml
    version: 1
    refs:
-     AGENTROUTER_API_KEY: sk-...
+     AGENTROUTER_API_KEY: sk-...              # 推理
+     AGENTROUTER_ACCOUNT_TOKEN: <系统令牌>      # 控制台看板
+     AGENTROUTER_USER_ID: "12345"             # 控制台数字用户 ID
    ```
-3. 或设置环境变量 `AGENTROUTER_API_KEY`。
+3. 或设置同名环境变量。
 
 旧版本曾把明文密钥写在 `~/.dsh/agentrouter/config.json`。启动时若检测到该副本，
 插件会在**凭据域确实已持有密钥**之后才删除它；否则只打印一条提示，绝不丢钥匙。
+
+---
+
+## 📊 官网控制台面板
+
+设置卡片底部有一块「官网控制台」面板，点「刷新」由 **Host 半边**去取（浏览器发不出
+中转站要求的 User-Agent，也读不到凭据存储）：
+
+| 数据 | 来源 |
+|---|---|
+| 余额 / 已用额度 / 请求次数 / 分组 | `/api/user/self` |
+| 消耗趋势 + 按模型统计 | `/api/data/self`、`/api/log/self/stat` |
+| 今日签到状态 + 奖励金额 | `/api/log/self`（按 **北京时间** 当天判定） |
+| 可用模型 | `/api/user/models` |
+| 公告 | `/api/status`（**无需凭据**） |
+
+失败不会静默：面板底部会把**每个读取失败的接口**列出来（WAF 质询页、`access token 无效`、
+超时等各自区分）。
+
+源站选择：先试国内源站直连，只有**连不上或返回 WAF 页**才切到 `dashboardBaseUrl`
+（默认 `agentrouter.org`，走代理）。**401 不切换** —— 那是凭据问题，换源只会把同一次
+被拒的请求再发一遍。
+
+> **签到只读不写。** 面板显示「今日是否已签到 / 奖励多少」，但**不会**替你执行签到。
+> 真正签到需要账号密码走「退出 → 重新登录」流程（AgentRouter 的当日奖励在登录时发放），
+> 且站方开启 Turnstile 人机验证时会失败。要自动化请另行开启。
 
 ---
 
@@ -244,7 +291,7 @@ POST /plugins/agentrouter/test
 node test/plugin.test.mjs     # 或 pnpm test
 ```
 
-50 项，全部离线（对本地 stub 中转站），覆盖：未鉴权即时拦截、无效代理拦截、零本地回环端口验证、取消生成即时中止上游连接防盗刷、Anthropic 思考真签名捕获与回放（无假签名安全降级）、**三种协议的出站线格式**、**Responses 的扁平 item / 扁平工具 / `function_call_output` 回放**、**Responses 的 reasoning item 原样留档与回放**、**`incomplete` → `max-tokens`**、**`response.failed` → error finish**、`strict` 工具保护、静默重试的四种判定与外层防放大、OpenAI / Responses / Anthropic 三协议 SSE 流式增量解析、自适应 thinking budget 约束、代理 scheme 校验、volatile 解包、模型目录同步的幂等性、协议择优、原生适配器契约与动态配置、以及「唯一的 HTTP 接口」这一约束。
+54 项，全部离线（对本地 stub 中转站），覆盖：未鉴权即时拦截、无效代理拦截、零本地回环端口验证、取消生成即时中止上游连接防盗刷、Anthropic 思考真签名捕获与回放（无假签名安全降级）、**三种协议的出站线格式**、**Responses 的扁平 item / 扁平工具 / `function_call_output` 回放**、**Responses 的 reasoning item 原样留档与回放**、**`incomplete` → `max-tokens`**、**`response.failed` → error finish**、`strict` 工具保护、静默重试的四种判定与外层防放大、OpenAI / Responses / Anthropic 三协议 SSE 流式增量解析、自适应 thinking budget 约束、代理 scheme 校验、volatile 解包、模型目录同步的幂等性、协议择优、原生适配器契约与动态配置、**控制台客户端的无凭据即拒/跨源切换/北京时区签到边界**、**两套凭据各自独立追踪**、以及「只有无参数诊断接口」这一约束。
 
 > 若 `node --test` 因沙箱禁止子进程而报 `spawn EPERM`，直接 `node test/plugin.test.mjs` 即可。
 

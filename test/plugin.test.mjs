@@ -1341,6 +1341,55 @@ test('the client bundle registers under the package name with package-name deps'
   }
 });
 
+test('the system token is a second, independent credential channel', async () => {
+  const written = [];
+  const described = [];
+  const { exports } = await loadClientBundle();
+
+  const scopeValue = {
+    apiKeyEnv: 'AGENTROUTER_API_KEY',
+    accountTokenEnv: 'AGENTROUTER_ACCOUNT_TOKEN',
+    accountUserId: '12345',
+  };
+  const ctx = {
+    locale: { bind: () => (key) => key, register() {} },
+    effect(fn) { const d = fn(); return d; },
+    remote: {
+      $on: () => () => {},
+      credentials: {
+        describe: async (refs) => {
+          described.push(refs);
+          // 推理密钥有、系统令牌没有 —— 两个状态必须各算各的。
+          return { ok: true, value: { AGENTROUTER_API_KEY: { configured: true, writable: true } } };
+        },
+        set: async (ref, value) => { written.push([ref, value]); return {}; },
+      },
+    },
+    configForms: {
+      get: () => ({ subscribe: () => () => {}, getSnapshot: () => ({ status: 'ready', writable: true, value: scopeValue }) }),
+      whileServed: (_namespaces, register) => register(),
+    },
+    slots: { inject: (_slot, register) => register(), register: (options) => options },
+  };
+
+  exports.apply(ctx);
+  // 让挂起的 readCredential() 完成。
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.ok(described.length > 0, 'the card asks the credential domain about both refs');
+  assert.deepEqual(
+    described.at(-1),
+    ['AGENTROUTER_API_KEY', 'AGENTROUTER_ACCOUNT_TOKEN'],
+    'one describe call covers the inference key and the system token',
+  );
+  assert.equal(written.length, 0, 'reading must never write a credential');
+
+  assert.ok(
+    exports.inject.includes('remote.credentials'),
+    'the token is written through the credential domain, not the settings document',
+  );
+});
+
 test('the page mounts only into its own bundle slots, never the Official list', async () => {
   const { exports } = await loadClientBundle();
   const mounts = [];
@@ -1455,6 +1504,12 @@ test('the card renders every control from the projection, never from a field obj
     apiKey: field(''),
     apiKeyConfigured: true,
     apiKeyWritable: true,
+    accountToken: field(''),
+    accountTokenConfigured: false,
+    accountTokenWritable: true,
+    accountTokenEnv: field('AGENTROUTER_ACCOUNT_TOKEN'),
+    accountUserId: field('12345'),
+    dashboardBaseUrl: field('https://agentrouter.org'),
   };
 
   const tree = component({
