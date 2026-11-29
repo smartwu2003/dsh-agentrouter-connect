@@ -157,6 +157,20 @@ before(async () => {
         return;
       }
       res.writeHead(200, { 'content-type': 'text/event-stream' });
+      // Default body must match the protocol the caller chose: the Responses
+      // stream parser looks for output_item/output_text events, and feeding it
+      // an OpenAI chat frame yields zero blocks — which the adapter now treats
+      // as a silent upstream failure and retries without tools.
+      if (req.url.endsWith('/responses')) {
+        res.end([
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"m1","type":"message","status":"in_progress","content":[],"role":"assistant"}}',
+          'data: {"type":"response.output_text.delta","output_index":0,"item_id":"m1","delta":"ok"}',
+          'data: {"type":"response.output_item.done","output_index":0,"item":{"id":"m1","type":"message","status":"completed","content":[{"type":"output_text","text":"ok"}],"role":"assistant"}}',
+          'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}',
+          '',
+        ].join('\n\n'));
+        return;
+      }
       res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
     });
   });
@@ -1289,6 +1303,67 @@ test('toggling a model edits exactly one entry and keeps order', async () => {
   assert.deepEqual(mod.toggleModel(['a'], 'A', false), [], 'case-insensitive removal');
   assert.deepEqual(mod.toggleModel([], 'x', true), ['x']);
   assert.deepEqual(mod.toggleModel(['a'], 'a', true), ['a'], 'ticking twice is idempotent');
+});
+
+// ---------------------------------------------------------------------------
+// Silent-empty upstream defense
+//
+// The real-world failure (2026-11-29, this machine's own session): a 299-tool /
+// 345 KB Responses request got HTTP 200 and then NOTHING — no output item, no
+// delta, no terminal event. The relay accepted the payload and the model never
+// ran; the user saw a turn with no reply at all. Measured boundary: 220 tools /
+// 263 KB answers normally, 224 / 268 KB hangs. The adapter therefore keeps the
+// tools segment inside a byte budget and degrades to a tool-less retry when a
+// Responses stream still comes back empty.
+// ---------------------------------------------------------------------------
+
+test('an oversized tools segment is trimmed to the byte budget', async () => {
+  const mod = await host();
+  const big = { type: 'object', properties: { pad: { type: 'string', description: 'x'.repeat(2000) } }, required: [] };
+  const tools = Array.from({ length: 200 }, (_, i) => ({
+    type: 'function', name: `tool_${i}`, description: `t${i}`, parameters: { ...big },
+  }));
+  const fitted = mod.fitToolsToBudget(tools, 240 * 1024);
+  assert.ok(fitted.bytesBefore > 240 * 1024, 'the input must exceed the budget for this test to mean anything');
+  assert.ok(fitted.bytesAfter <= 240 * 1024, 'the fitted segment must fit the budget');
+  assert.ok(fitted.dropped.length > 0, 'some tools must have been dropped');
+  assert.equal(fitted.tools.length + fitted.dropped.length, tools.length, 'no tool is invented or lost');
+  // Original order is preserved among the kept tools.
+  const names = fitted.tools.map((t) => t.name);
+  const sorted = [...names].sort((x, y) => Number(x.slice(5)) - Number(y.slice(5)));
+  assert.deepEqual(names, sorted, 'kept tools stay in declaration order');
+});
+
+test('a Responses stream that returns zero content degrades to a tool-less retry', async () => {
+  useHome();
+  const mod = await host();
+  const adapter = createAdapter(mod, { protocolPreference: 'responses-first', customModels: ['gpt-6.2-astra'] });
+
+  // Upstream answers 200 but streams nothing at all — the exact silent failure.
+  // (raw must be truthy to hit the SSE branch of the stub; an empty string would
+  // fall into the JSON branch with no status and hang the request.)
+  script = [{ raw: '\n', persist: true, status: 200, contentType: 'text/event-stream' }];
+  const chunks = await collectStream(adapter.stream({
+    model: 'gpt-6.2-astra',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 'ping', description: 'x', parameters: { type: 'object', properties: {} } }],
+  }));
+
+  // The first dispatch carried tools; the degraded retry must not.
+  const dispatches = seen.filter((s) => s.url.endsWith('/responses'));
+  assert.ok(dispatches.length >= 2, `the adapter must retry once (saw ${dispatches.length} dispatches)`);
+  const first = JSON.parse(dispatches[0].body);
+  const second = JSON.parse(dispatches.at(-1).body);
+  assert.ok(Array.isArray(first.tools) && first.tools.length === 1, 'the first attempt sends the tools');
+  assert.equal(second.tools, undefined, 'the degraded retry goes out without tools');
+
+  // The retry went out without tools; against this stub it is empty again, so
+  // the turn ends with a clean stop instead of hanging or throwing — the user
+  // gets a defined (if empty) answer and a warning in the host log.
+  const finish = chunks.find((c) => c.type === 'finish');
+  assert.ok(finish, 'the degraded turn still terminates');
+  assert.equal(finish.reason.kind, 'stop');
+  assert.ok(!chunks.some((c) => c.type === 'error'), 'no unhandled error is thrown');
 });
 
 test('a model tick reaches the form as text, not as an array', async () => {

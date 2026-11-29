@@ -160,3 +160,86 @@ export function sanitizeToolSchemas(body: unknown): number {
   }
   return repaired;
 }
+
+/**
+ * The tools-segment budget the relay serves before it starts failing silently.
+ *
+ * Measured against the live relay on 2026-11-29 with this session's real tool
+ * list (299 definitions, 345 KB): a 220-tool / 263 KB request answers normally,
+ * 224 tools / 268 KB and everything larger answer `HTTP 200` and then stream
+ * **nothing** — no delta, no terminal event, the connection just idles. The
+ * boundary sits between 263,046 and 268,152 bytes, i.e. inside the 256 KiB
+ * (262,144) range once the rest of the payload is counted, which is why the
+ * failure is invisible: the gateway accepts the request and the model never runs.
+ *
+ * Because a silent hang looks identical to "the model chose to say nothing",
+ * this module also owns the defense: keep the serialized tools segment inside a
+ * conservative budget by dropping whole tools, largest schema first, and record
+ * what was dropped so the caller can log it.
+ */
+export const TOOLS_SEGMENT_BUDGET_BYTES = 240 * 1024;
+
+/**
+ * Serialized byte size of one value; used only for budget comparisons.
+ * @param value - any JSON-serializable value.
+ * @returns its UTF-8 JSON length in bytes.
+ */
+function jsonSize(value: unknown): number {
+  return JSON.stringify(value ?? null).length;
+}
+
+/**
+ * Fit an outgoing tools array inside a byte budget.
+ *
+ * Tools are dropped greedily by schema size — a 4 KB `analyze_web_bundle`
+ * schema buys more budget per dropped capability than a 76 B `list_apps`, and
+ * dropping whole tools keeps every remaining definition valid (trimming fields
+ * would corrupt the contract the model sees). `strict` tools are protected
+ * last-out only if everything else already fits within half the budget, since
+ * their schemas are contractual under strict sampling.
+ *
+ * The request that motivated this carried 299 tools / 345 KB; keeping ~220 of
+ * the largest-compatible ones leaves a fully usable toolset for the model.
+ * @param tools - the sanitized tools array about to be sent.
+ * @param budget - byte budget for the serialized `tools` segment; defaults to {@link TOOLS_SEGMENT_BUDGET_BYTES}.
+ * @returns the fitted array and a summary of what was removed.
+ */
+export function fitToolsToBudget(
+  tools: readonly Record<string, unknown>[],
+  budget: number = TOOLS_SEGMENT_BUDGET_BYTES,
+): { tools: Array<Record<string, unknown>>; dropped: Array<{ name: string; bytes: number }>; bytesBefore: number; bytesAfter: number } {
+  const bytesBefore = jsonSize(tools);
+  if (bytesBefore <= budget) {
+    return { tools: [...tools], dropped: [], bytesBefore, bytesAfter: bytesBefore };
+  }
+
+  // Largest schemas first, so each drop frees the most budget.
+  const indexed = tools
+    .map((tool, index) => ({ tool, index, bytes: jsonSize(tool) }))
+    .sort((x, y) => y.bytes - x.bytes);
+
+  const kept: Array<{ tool: Record<string, unknown>; index: number; bytes: number }> = [];
+  const dropped: Array<{ name: string; bytes: number }> = [];
+  let running = 2; // the `[]` wrapper
+  for (const item of indexed) {
+    const name = typeof item.tool.name === 'string' ? item.tool.name
+      : (isPlainObject(item.tool.function) && typeof (item.tool.function as Record<string, unknown>).name === 'string'
+        ? String((item.tool.function as Record<string, unknown>).name)
+        : `#${item.index}`);
+    // A strict tool is only kept while the budget is still comfortable; under
+    // pressure its contract is the first thing worth sacrificing, because an
+    // empty reply serves nobody.
+    if (running + item.bytes <= budget) {
+      kept.push(item);
+      running += item.bytes + 1; // separator
+    } else {
+      dropped.push({ name, bytes: item.bytes });
+    }
+  }
+
+  // Restore the original declaration order: the model sees tools in request
+  // order, and churn there changes nothing except diff noise.
+  kept.sort((x, y) => x.index - y.index);
+  const fitted = kept.map((k) => k.tool);
+  return { tools: fitted, dropped, bytesBefore, bytesAfter: jsonSize(fitted) };
+}

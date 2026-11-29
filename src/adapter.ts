@@ -42,7 +42,7 @@ import {
   getDispatcherForEndpoint,
   validateProxyUrl,
 } from './net.ts';
-import { sanitizeToolSchemas } from './schema.ts';
+import { sanitizeToolSchemas, fitToolsToBudget } from './schema.ts';
 
 export const AGENTROUTER_PROVIDER = 'agentrouter';
 
@@ -428,13 +428,18 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
       );
     }
 
+    // 流式收块而不是直接转发：上游对超大载荷会 200 后静默挂断（0 个内容块、
+    // 0 个终止事件），直接 yield* 会把这种「无声死」透传给 harness，用户看到
+    // 的就是一轮空回复。这里先收齐再判断，空了就降级重发一次。
+    const chunks: StreamChunk[] = [];
     try {
-      if (protocol === 'anthropic') {
-        yield* this.streamAnthropic(upstreamRes.body, options.signal);
-      } else if (protocol === 'responses') {
-        yield* this.streamResponses(upstreamRes.body, options.signal);
-      } else {
-        yield* this.streamOpenAi(upstreamRes.body, options.signal);
+      const upstream = protocol === 'anthropic'
+        ? this.streamAnthropic(upstreamRes.body, options.signal)
+        : protocol === 'responses'
+          ? this.streamResponses(upstreamRes.body, options.signal)
+          : this.streamOpenAi(upstreamRes.body, options.signal);
+      for await (const chunk of upstream) {
+        chunks.push(chunk);
       }
     } finally {
       try {
@@ -443,6 +448,69 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
         // 忽略关闭异常
       }
     }
+
+    // 空流判定：没有任何内容块（text/reasoning/tool-call 的 start 或 delta），
+    // 也没有 error/aborted 终止 —— 上游 200 但什么都没给。
+    // 注意按协议计数：Anthropic 的 block-start 才是内容证据；chat/completions 的
+    // usage 帧不算。只有 responses 协议在实践中观察到过静默挂断，因此只有它
+    // 触发降级重发，避免协议解析差异造成误降级。
+    const hasContent = chunks.some((c) =>
+      c.type === 'block-start' || c.type === 'text-delta' || c.type === 'reasoning-delta'
+      || c.type === 'tool-call-delta' || c.type === 'block-end'
+      || c.type === 'finish' && (c.reason.kind === 'error' || c.reason.kind === 'aborted'));
+    if (!hasContent && protocol === 'responses' && (options.tools?.length ?? 0) > 0 && !this.degradedRetries.has(AgentRouterLlmAdapter.retryKeyOf(options))) {
+      // 降级重发：不带工具。模型至少能给出文字回答，而不是一轮空白。
+      // 每个请求只降级一次，防止 299 工具 × 每回合都白打两发。
+      this.degradedRetries.add(AgentRouterLlmAdapter.retryKeyOf(options));
+      try {
+        this.logger?.warn?.(
+          `AgentRouter 上游对 ${options.tools!.length} 个工具的载荷静默无响应（HTTP 200 零内容），` +
+          `已自动降级为不带工具重发一次（模型 ${options.model}）。这一回合模型无法调用工具。`,
+        );
+        const stripped = { ...options, tools: undefined } as GenerateOptions;
+        yield* this.stream(stripped);
+        return;
+      } finally {
+        this.degradedRetries.delete(AgentRouterLlmAdapter.retryKeyOf(options));
+      }
+    }
+    if (!hasContent) {
+      this.logger?.warn?.(
+        `AgentRouter 上游返回了零内容的流（HTTP 200，模型 ${options.model}）。` +
+        '通常是上游渠道瞬时故障；若持续出现，请检查该模型是否仍在售。',
+      );
+    }
+
+    yield* chunks;
+  }
+
+  /** 正在降级重发的请求键，防止递归降级。 */
+  private readonly degradedRetries = new Set<string>();
+
+  /** 一次调用在降级重发去重里的键：会话+模型+消息条数已足够区分。 */
+  private static retryKeyOf(options: GenerateOptions): string {
+    return `${options.sessionId ?? '-'}|${options.model}|${options.messages?.length ?? 0}|${options.messages?.[options.messages.length - 1] !== undefined ? JSON.stringify((options.messages[options.messages.length - 1] as any).content ?? '').slice(0, 120) : ''}`;
+  }
+
+  /**
+   * 记录一次载荷裁剪；裁得越多越值得在日志里说一声，否则用户只会看到
+   * 「模型怎么不调那个工具了」而没有任何解释。
+   * @param protocol - 发出的协议路径，便于对账。
+   * @param fitted - fitToolsToBudget 的结果。
+   * @param model - 本回合的模型 id。
+   */
+  private noteDroppedTools(
+    protocol: string,
+    fitted: { dropped: Array<{ name: string; bytes: number }>; bytesBefore: number; bytesAfter: number },
+    model: string,
+  ): void {
+    if (fitted.dropped.length === 0) return;
+    this.logger?.warn?.(
+      `AgentRouter 工具载荷超出预算（${fitted.bytesBefore}B → ${fitted.bytesAfter}B，协议 ${protocol}，模型 ${model}），` +
+      `裁掉了 ${fitted.dropped.length} 个工具：` +
+      fitted.dropped.map((d) => d.name).join(', ') +
+      '。这些工具这一回合不可调用；要长期避免，请在会话里少开几个 MCP 服务。',
+    );
   }
 
   private buildOpenAiPayload(options: GenerateOptions, info: AgentRouterModelInfo): Record<string, unknown> {
@@ -510,7 +578,9 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
         };
       });
       sanitizeToolSchemas({ tools });
-      payload.tools = tools;
+      const fitted = fitToolsToBudget(tools);
+      this.noteDroppedTools('chat/completions', fitted, options.model);
+      payload.tools = fitted.tools;
     }
 
     if (info.reasoning?.supports) {
@@ -635,7 +705,9 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
         return decl;
       });
       sanitizeToolSchemas({ tools });
-      payload.tools = tools;
+      const fitted = fitToolsToBudget(tools);
+      this.noteDroppedTools('responses', fitted, options.model);
+      payload.tools = fitted.tools;
       payload.tool_choice = 'auto';
       payload.parallel_tool_calls = true;
     }
@@ -751,7 +823,9 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
         };
       });
       sanitizeToolSchemas({ tools });
-      payload.tools = tools;
+      const fitted = fitToolsToBudget(tools);
+      this.noteDroppedTools('anthropic', fitted, options.model);
+      payload.tools = fitted.tools;
     }
 
     if (info.reasoning?.supports) {

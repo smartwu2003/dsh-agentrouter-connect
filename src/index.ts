@@ -86,6 +86,7 @@ export {
   type ConsoleCredentials,
 } from './console.ts';
 export { buildModelRows, toggleModel, type ModelRowView } from './model-picker.ts';
+export { fitToolsToBudget, TOOLS_SEGMENT_BUDGET_BYTES, sanitizeToolSchemas, sanitizeJsonSchema } from './schema.ts';
 
 export const name = 'llm-agentrouter';
 export const inject = ['llm'];
