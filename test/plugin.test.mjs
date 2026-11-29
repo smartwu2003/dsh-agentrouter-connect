@@ -1381,19 +1381,17 @@ test('a Responses stream that returns zero content degrades to a tool-less retry
 
   // The first dispatch carried tools; the degraded retry must not.
   const dispatches = seen.filter((s) => s.url.endsWith('/responses'));
-  assert.ok(dispatches.length >= 2, `the adapter must retry once (saw ${dispatches.length} dispatches)`);
+  assert.equal(dispatches.length, 2, "the adapter must retry exactly once");
   const first = JSON.parse(dispatches[0].body);
   const second = JSON.parse(dispatches.at(-1).body);
   assert.ok(Array.isArray(first.tools) && first.tools.length === 1, 'the first attempt sends the tools');
   assert.equal(second.tools, undefined, 'the degraded retry goes out without tools');
 
-  // The retry went out without tools; against this stub it is empty again, so
-  // the turn ends with a clean stop instead of hanging or throwing — the user
-  // gets a defined (if empty) answer and a warning in the host log.
+  // The retry is also empty, so surface a failure to the caller.
   const finish = chunks.find((c) => c.type === 'finish');
   assert.ok(finish, 'the degraded turn still terminates');
-  assert.equal(finish.reason.kind, 'stop');
-  assert.ok(!chunks.some((c) => c.type === 'error'), 'no unhandled error is thrown');
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'INVALID_RESPONSE');
 });
 
 test('a model tick reaches the form as text, not as an array', async () => {

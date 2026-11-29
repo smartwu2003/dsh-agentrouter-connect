@@ -25,6 +25,7 @@ import type {
   ReplayEnvelope,
 } from '@deepseek-ai/dsh-llm';
 import { request as undiciRequest } from 'undici';
+import { StringDecoder } from 'node:string_decoder';
 import {
   fallbackModel,
   resolveActiveModels,
@@ -428,10 +429,10 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
       );
     }
 
-    // 流式收块而不是直接转发：上游对超大载荷会 200 后静默挂断（0 个内容块、
-    // 0 个终止事件），直接 yield* 会把这种「无声死」透传给 harness，用户看到
-    // 的就是一轮空回复。这里先收齐再判断，空了就降级重发一次。
-    const chunks: StreamChunk[] = [];
+    // 在正文或有效工具调用出现前暂存事件，允许丢弃只有加密推理的回合。
+    const pending: StreamChunk[] = [];
+    let startedOutput = false;
+    let reachedTokenLimit = false;
     try {
       const upstream = protocol === 'anthropic'
         ? this.streamAnthropic(upstreamRes.body, options.signal)
@@ -439,7 +440,28 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
           ? this.streamResponses(upstreamRes.body, options.signal)
           : this.streamOpenAi(upstreamRes.body, options.signal);
       for await (const chunk of upstream) {
-        chunks.push(chunk);
+        if (startedOutput) {
+          yield chunk;
+          continue;
+        }
+        if (chunk.type === 'finish') {
+          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            yield chunk;
+            return;
+          }
+          reachedTokenLimit = chunk.reason.kind === 'max-tokens';
+        }
+        pending.push(chunk);
+        const hasOutput = (chunk.type === 'text-delta' && chunk.text.trim().length > 0)
+          || (chunk.type === 'block-end' && (
+            (chunk.block.type === 'text' && chunk.block.text.trim().length > 0)
+            || (chunk.block.type === 'tool-call' && Boolean(chunk.block.id && chunk.block.name))
+          ));
+        if (hasOutput) {
+          startedOutput = true;
+          yield* pending;
+          pending.length = 0;
+        }
       }
     } finally {
       try {
@@ -449,49 +471,18 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
       }
     }
 
-    // 空流判定：没有任何**实质**内容 —— 上游 200 但什么都没给，或只吐了
-    // 加密推理块（relay 的 reasoning item 没有明文摘要，对用户等于空白）。
-    // 实测（2026-11-29 12:51 的真实回合）：299 工具载荷下上游回 completed，
-    // blocks 只有 reasoning —— 用户看到的仍是「啥回复都没有」。
-    // 注意按协议计数：只有 responses 协议在实践中观察到过静默挂断，因此只有它
-    // 触发降级重发，避免协议解析差异造成误降级。
-    const hasUsableText = chunks.some((c) =>
-      (c.type === 'text-delta' && c.text)
-      || (c.type === 'tool-call-delta')
-      || (c.type === 'block-end' && (c.block.type === 'text' || c.block.type === 'tool-call'))
-      || c.type === 'finish' && (c.reason.kind === 'error' || c.reason.kind === 'aborted'));
-    if (!hasUsableText && protocol === 'responses' && (options.tools?.length ?? 0) > 0 && !this.degradedRetries.has(AgentRouterLlmAdapter.retryKeyOf(options))) {
-      // 降级重发：不带工具。模型至少能给出文字回答，而不是一轮空白。
-      // 每个请求只降级一次，防止 299 工具 × 每回合都白打两发。
-      this.degradedRetries.add(AgentRouterLlmAdapter.retryKeyOf(options));
-      try {
-        this.logger?.warn?.(
-          `AgentRouter 上游对 ${options.tools!.length} 个工具的载荷静默无响应（HTTP 200 零内容），` +
-          `已自动降级为不带工具重发一次（模型 ${options.model}）。这一回合模型无法调用工具。`,
-        );
-        const stripped = { ...options, tools: undefined } as GenerateOptions;
-        yield* this.stream(stripped);
-        return;
-      } finally {
-        this.degradedRetries.delete(AgentRouterLlmAdapter.retryKeyOf(options));
-      }
-    }
-    if (!hasUsableText) {
+    if (startedOutput) return;
+    if (protocol === 'responses' && options.tools?.length) {
       this.logger?.warn?.(
-        `AgentRouter 上游返回了零可用内容的流（HTTP 200，模型 ${options.model}）。` +
-        '通常是上游渠道瞬时故障；若持续出现，请检查该模型是否仍在售。',
+        `AgentRouter 上游未返回可用内容（模型 ${options.model}，${options.tools.length} 个工具），将禁用工具重发一次。`,
       );
+      yield* this.stream({ ...options, tools: undefined });
+      return;
     }
-
-    yield* chunks;
-  }
-
-  /** 正在降级重发的请求键，防止递归降级。 */
-  private readonly degradedRetries = new Set<string>();
-
-  /** 一次调用在降级重发去重里的键：会话+模型+消息条数已足够区分。 */
-  private static retryKeyOf(options: GenerateOptions): string {
-    return `${options.sessionId ?? '-'}|${options.model}|${options.messages?.length ?? 0}|${options.messages?.[options.messages.length - 1] !== undefined ? JSON.stringify((options.messages[options.messages.length - 1] as any).content ?? '').slice(0, 120) : ''}`;
+    const detail = reachedTokenLimit ? '输出达到令牌上限，未生成可用内容' : '返回了 HTTP 200，但没有正文或有效工具调用';
+    const message = `AgentRouter 模型 ${options.model}：${detail}。`;
+    this.logger?.warn?.(message);
+    yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_RESPONSE', message } } };
   }
 
   /**
@@ -1065,6 +1056,18 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
     }
   }
 
+  private async *responseLines(body: import('undici').Dispatcher.ResponseData['body']): AsyncGenerator<string> {
+    const decoder = new StringDecoder('utf8');
+    let tail = '';
+    for await (const chunk of body) {
+      const lines = (tail + decoder.write(chunk as Buffer)).split('\n');
+      tail = lines.pop() ?? '';
+      yield* lines;
+    }
+    const lastLine = tail + decoder.end();
+    if (lastLine) yield lastLine;
+  }
+
   /**
    * 解码 `/v1/responses` 的 SSE 流。
    *
@@ -1108,18 +1111,60 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    let buffer = '';
     let nextBlockIdx = 0;
-    let finishEmitted = false;
     const open = new Map<number, OpenBlock>();
     const allBlocks: OpenBlock[] = [];
     /** output_index → 内容块序号（两者通常相同，但不假设）。 */
     const blockOfOutputIndex = new Map<number, number>();
     /** function_call 的 item_id → 内容块序号。 */
     const blockOfItemId = new Map<string, number>();
-    /** 该回合按原样收到、可原样回放的 reasoning item。 */
-    const replayReasoningItems: unknown[] = [];
     let sawToolCall = false;
+
+    function* beginItem(outputIndex: number, item: any): Generator<StreamChunk> {
+      if (blockOfOutputIndex.has(outputIndex)) return;
+      let block: OpenBlock;
+      if (item?.type === 'message') {
+        block = { kind: 'text', acc: '' };
+      } else if (item?.type === 'reasoning') {
+        block = { kind: 'reasoning', acc: '', signature: '' };
+      } else if (item?.type === 'function_call') {
+        block = { kind: 'tool-call', id: item.call_id ?? '', name: item.name ?? '', acc: '' };
+      } else {
+        return;
+      }
+      const index = nextBlockIdx++;
+      if (block.kind === 'tool-call' && typeof item.id === 'string') blockOfItemId.set(item.id, index);
+      blockOfOutputIndex.set(outputIndex, index);
+      open.set(index, block);
+      allBlocks.push(block);
+      yield { type: 'block-start', index, blockType: block.kind };
+    }
+
+    const finishItem = function* (this: AgentRouterLlmAdapter, outputIndex: number, item: any): Generator<StreamChunk> {
+      yield* beginItem(outputIndex, item);
+      const index = blockOfOutputIndex.get(outputIndex);
+      if (index === undefined) return;
+      const block = open.get(index);
+      if (!block) return;
+      if (block.kind === 'tool-call' && item?.type === 'function_call') {
+        block.id = item.call_id || block.id;
+        block.name = item.name || block.name;
+        if (typeof item.arguments === 'string') block.acc = item.arguments;
+        sawToolCall ||= Boolean(block.id && block.name);
+      } else if (block.kind === 'reasoning' && item?.type === 'reasoning') {
+        block.signature = typeof item.encrypted_content === 'string' ? item.encrypted_content : '';
+        block.item = item;
+      } else if (block.kind === 'text' && Array.isArray(item?.content)) {
+        const text = item.content.map((part: any) => part?.text ?? part?.refusal ?? '').join('');
+        if (text.length >= block.acc.length) {
+          const missing = text.startsWith(block.acc) ? text.slice(block.acc.length) : '';
+          block.acc = text;
+          if (missing) yield { type: 'text-delta', index, text: missing };
+        }
+      }
+      open.delete(index);
+      yield* this.closeBlocks(new Map([[index, block]]));
+    };
 
     const buildReplayState = (status: string): ReplayEnvelope => ({
       response: { kind: 'responses', status },
@@ -1139,182 +1184,125 @@ export class AgentRouterLlmAdapter extends LlmAdapter {
     };
 
     try {
-      for await (const chunk of body) {
+      for await (const rawLine of this.responseLines(body)) {
         if (signal?.aborted) {
           yield* this.closeBlocks(open);
           yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Request aborted' } } };
           return;
         }
 
-        buffer += (chunk as Buffer).toString('utf8');
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const dataStr = line.slice(5).trim();
+        if (dataStr === '[DONE]') break;
+        if (!dataStr) continue;
 
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
+        let json: any;
+        try {
+          json = JSON.parse(dataStr);
+        } catch {
+          continue;
+        }
+        const type = json?.type ?? '';
+        const outputIndex: number = typeof json?.output_index === 'number' ? json.output_index : 0;
 
-          let json: any;
-          try {
-            json = JSON.parse(dataStr);
-          } catch {
-            continue;
-          }
-          const type = json?.type ?? '';
-          const outputIndex: number = typeof json?.output_index === 'number' ? json.output_index : 0;
+        // 1. 新 item 开始
+        if (type === 'response.output_item.added') {
+          yield* beginItem(outputIndex, json.item);
+          continue;
+        }
 
-          // 1. 新 item 开始
-          if (type === 'response.output_item.added') {
-            const item = json.item;
-            if (item?.type === 'message') {
-              const idx = nextBlockIdx++;
-              blockOfOutputIndex.set(outputIndex, idx);
-              const tb: OpenBlock = { kind: 'text', acc: '' };
-              open.set(idx, tb);
-              allBlocks.push(tb);
-              yield { type: 'block-start', index: idx, blockType: 'text' };
-            } else if (item?.type === 'reasoning') {
-              const idx = nextBlockIdx++;
-              blockOfOutputIndex.set(outputIndex, idx);
-              const rb: OpenBlock = { kind: 'reasoning', acc: '', signature: '' };
-              open.set(idx, rb);
-              allBlocks.push(rb);
-              yield { type: 'block-start', index: idx, blockType: 'reasoning' };
-            } else if (item?.type === 'function_call') {
-              sawToolCall = true;
-              const idx = nextBlockIdx++;
-              blockOfOutputIndex.set(outputIndex, idx);
-              if (typeof item.id === 'string') blockOfItemId.set(item.id, idx);
-              const tcb: OpenBlock = { kind: 'tool-call', id: item.call_id ?? '', name: item.name ?? '', acc: '' };
-              open.set(idx, tcb);
-              allBlocks.push(tcb);
-              yield { type: 'block-start', index: idx, blockType: 'tool-call' };
-            }
-            continue;
-          }
+        // 2. 正文增量
+        if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
+          const delta = typeof json.delta === 'string' ? json.delta : '';
+          if (!delta) continue;
+          yield* beginItem(outputIndex, { type: 'message' });
+          const idx = blockOfOutputIndex.get(outputIndex);
+          if (idx === undefined) continue;
+          const block = open.get(idx);
+          if (block?.kind !== 'text') continue;
+          block.acc += delta;
+          yield { type: 'text-delta', index: idx, text: delta };
+          continue;
+        }
 
-          // 2. 正文增量
-          if (type === 'response.output_text.delta') {
-            const idx = blockOfOutputIndex.get(outputIndex);
-            const delta = typeof json.delta === 'string' ? json.delta : '';
-            if (idx === undefined || !delta) continue;
-            const block = open.get(idx);
-            if (block?.kind === 'text') block.acc += delta;
-            yield { type: 'text-delta', index: idx, text: delta };
-            continue;
-          }
+        // 3. 工具参数增量
+        if (type === 'response.function_call_arguments.delta') {
+          const idx = blockOfItemId.get(json.item_id) ?? blockOfOutputIndex.get(outputIndex);
+          const delta = typeof json.delta === 'string' ? json.delta : '';
+          if (idx === undefined) continue;
+          const block = open.get(idx);
+          if (block?.kind === 'tool-call' && delta) block.acc += delta;
+          yield {
+            type: 'tool-call-delta',
+            index: idx,
+            id: ((block?.kind === 'tool-call' && block.id) || 'call_' + idx) as ToolCallId,
+            ...(block?.kind === 'tool-call' && block.name ? { name: block.name } : {}),
+            argumentsDelta: delta,
+          };
+          continue;
+        }
 
-          // 3. 工具参数增量
-          if (type === 'response.function_call_arguments.delta') {
-            const idx = blockOfItemId.get(json.item_id) ?? blockOfOutputIndex.get(outputIndex);
-            const delta = typeof json.delta === 'string' ? json.delta : '';
-            if (idx === undefined) continue;
-            const block = open.get(idx);
-            if (block?.kind === 'tool-call' && delta) block.acc += delta;
+        // 4. item 结束 —— 块结束的权威位置
+        if (type === 'response.output_item.done') {
+          yield* finishItem.call(this, outputIndex, json.item);
+          continue;
+        }
+
+        // 5. 终止
+        if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed' || type === 'error') {
+          const response = json.response ?? {};
+          const usage = response.usage;
+          if (usage) {
             yield {
-              type: 'tool-call-delta',
-              index: idx,
-              id: ((block?.kind === 'tool-call' && block.id) || 'call_' + idx) as ToolCallId,
-              ...(block?.kind === 'tool-call' && block.name ? { name: block.name } : {}),
-              argumentsDelta: delta,
+              type: 'usage',
+              usage: {
+                inputTokens: usage.input_tokens ?? 0,
+                outputTokens: usage.output_tokens ?? 0,
+                totalTokens: usage.total_tokens ?? 0,
+                ...(usage.input_tokens_details?.cached_tokens
+                  ? { cacheReadTokens: usage.input_tokens_details.cached_tokens }
+                  : {}),
+                ...(usage.output_tokens_details?.reasoning_tokens
+                  ? { reasoningTokens: usage.output_tokens_details.reasoning_tokens }
+                  : {}),
+              },
             };
-            continue;
           }
 
-          // 4. item 结束 —— 块结束的权威位置
-          if (type === 'response.output_item.done') {
-            const idx = blockOfOutputIndex.get(outputIndex);
-            const item = json.item;
-            if (idx === undefined) continue;
-            const block = open.get(idx);
-            if (block === undefined) continue;
-
-            if (block.kind === 'tool-call' && item?.type === 'function_call') {
-              // 上游在 done 里给出完整 arguments，比拼接结果更权威。
-              if (item.call_id) block.id = item.call_id;
-              if (item.name) block.name = item.name;
-              if (typeof item.arguments === 'string' && item.arguments.length >= block.acc.length) {
-                block.acc = item.arguments;
-              }
-            }
-            if (block.kind === 'reasoning' && item?.type === 'reasoning') {
-              // 中转站不发明文摘要，只给加密块；原样留着以便下一轮回放。
-              block.signature = typeof item.encrypted_content === 'string' ? item.encrypted_content : '';
-              block.item = item;
-              replayReasoningItems.push(item);
-            }
-            if (block.kind === 'text' && Array.isArray(item?.content)) {
-              const joined = item.content
-                .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-                .join('');
-              if (joined && joined.length >= block.acc.length) block.acc = joined;
-            }
-
-            open.delete(idx);
-            yield* this.closeBlocks(new Map<number, OpenBlock>([[idx, block]]));
-            continue;
-          }
-
-          // 5. 终止
-          if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
-            const response = json.response ?? {};
-            const usage = response.usage;
-            if (usage) {
-              yield {
-                type: 'usage',
-                usage: {
-                  inputTokens: usage.input_tokens ?? 0,
-                  outputTokens: usage.output_tokens ?? 0,
-                  totalTokens: usage.total_tokens ?? 0,
-                  ...(usage.input_tokens_details?.cached_tokens
-                    ? { cacheReadTokens: usage.input_tokens_details.cached_tokens }
-                    : {}),
-                  ...(usage.output_tokens_details?.reasoning_tokens
-                    ? { reasoningTokens: usage.output_tokens_details.reasoning_tokens }
-                    : {}),
+          if (type === 'response.failed' || type === 'error') {
+            // 上游明确报告失败：先把已打开的块收口，再以 error 结束。
+            yield* this.closeBlocks(open);
+            const failure = response.error ?? json.error ?? json;
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: typeof failure.code === 'string' && failure.code ? failure.code : 'INVALID_RESPONSE',
+                  message: typeof failure.message === 'string' && failure.message
+                    ? failure.message
+                    : 'AgentRouter 上游报告该回合失败。',
                 },
-              };
-            }
-
-            if (type === 'response.failed') {
-              // 上游明确报告失败：先把已打开的块收口，再以 error 结束。
-              yield* this.closeBlocks(open);
-              finishEmitted = true;
-              const failure = response.error ?? {};
-              yield {
-                type: 'finish',
-                reason: {
-                  kind: 'error',
-                  failure: {
-                    code: typeof failure.code === 'string' && failure.code ? failure.code : 'INVALID_RESPONSE',
-                    message: typeof failure.message === 'string' && failure.message
-                      ? failure.message
-                      : 'AgentRouter 上游报告该回合失败。',
-                  },
-                },
-              };
-              return;
-            }
-
-            if (!finishEmitted) {
-              finishEmitted = true;
-              yield* this.closeBlocks(open);
-              const status = typeof response.status === 'string' ? response.status : (type === 'response.incomplete' ? 'incomplete' : 'completed');
-              const terminal = finishKind(status);
-              yield { ...terminal, replayState: buildReplayState(status) };
-            }
-            continue;
+              },
+            };
+            return;
           }
+
+          if (Array.isArray(response.output)) {
+            for (const [index, item] of response.output.entries()) {
+              yield* finishItem.call(this, index, item);
+            }
+          }
+          yield* this.closeBlocks(open);
+          const status = typeof response.status === 'string' ? response.status : (type === 'response.incomplete' ? 'incomplete' : 'completed');
+          yield { ...finishKind(status), replayState: buildReplayState(status) };
+          return;
         }
       }
 
       yield* this.closeBlocks(open);
-      if (!finishEmitted) {
-        finishEmitted = true;
-        yield { type: 'finish', reason: { kind: 'stop' }, replayState: buildReplayState('completed') };
-      }
+      yield { ...finishKind('completed'), replayState: buildReplayState('completed') };
     } catch (err: any) {
       if (signal?.aborted) {
         yield* this.closeBlocks(open);
